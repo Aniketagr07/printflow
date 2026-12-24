@@ -1,6 +1,7 @@
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import { M3Repository } from '../database/m3Repository';
+import { M6Repository } from '../database/m6Repository';
 import {
   M4Repository,
   type PrintJobRow,
@@ -60,6 +61,27 @@ const failSchema = z.object({
 const reconcileSchema = z.object({
   resolution: z.enum(['COMPLETED', 'FAILED', 'CANCELLED', 'QUEUED']),
   note: z.string().trim().min(1).max(500),
+});
+
+const docProcessResultSchema = z.object({
+  processingJobId: z.string().trim().min(2).max(128),
+  documentSha256: z.string().regex(/^[0-9a-fA-F]{64}$/),
+  status: z.enum(['VALIDATED', 'REJECTED', 'PROCESSING_FAILED']),
+  processorName: z.string().trim().min(1).max(100).default('local-pypdf-validator-v1'),
+  pageCount: z.number().int().positive().max(5000).nullable().optional(),
+  pageDimensions: z
+    .array(
+      z.object({
+        page: z.number().int().positive(),
+        width_pt: z.number().positive(),
+        height_pt: z.number().positive(),
+      }),
+    )
+    .optional()
+    .default([]),
+  isEncrypted: z.boolean().optional().default(false),
+  errorCode: z.string().trim().max(64).nullable().optional(),
+  errorMessage: z.string().trim().max(500).nullable().optional(),
 });
 
 function errorJson(
@@ -420,6 +442,17 @@ agentRoute.post('/admin/orders/:orderId/dispatch', async (c) => {
   const m3Repo = new M3Repository(c.env.DB);
   const m4Repo = new M4Repository(c.env.DB);
 
+  const order = await m3Repo.getOrderById(orderId);
+  if (!order) return errorJson(c, 404, 'ORDER_NOT_FOUND', 'Order not found.');
+
+  const station = await m4Repo.getStationById(parsed.data.stationId);
+  if (!station || station.status !== 'ACTIVE') {
+    return errorJson(c, 404, 'STATION_NOT_FOUND', 'Active target station not found.');
+  }
+  if (station.shop_id !== order.shop_id) {
+    return errorJson(c, 403, 'SHOP_MISMATCH', 'Station does not belong to the order shop.');
+  }
+
   const existing = await m4Repo.getJobByOrderId(orderId);
   if (existing) {
     return c.json({
@@ -429,8 +462,6 @@ agentRoute.post('/admin/orders/:orderId/dispatch', async (c) => {
     });
   }
 
-  const order = await m3Repo.getOrderById(orderId);
-  if (!order) return errorJson(c, 404, 'ORDER_NOT_FOUND', 'Order not found.');
   if (order.status !== 'PAID') {
     return errorJson(
       c,
@@ -448,14 +479,6 @@ agentRoute.post('/admin/orders/:orderId/dispatch', async (c) => {
       'PAYMENT_NOT_VERIFIED',
       'Order has no verified processed payment.succeeded webhook event.',
     );
-  }
-
-  const station = await m4Repo.getStationById(parsed.data.stationId);
-  if (!station || station.status !== 'ACTIVE') {
-    return errorJson(c, 404, 'STATION_NOT_FOUND', 'Active target station not found.');
-  }
-  if (station.shop_id !== order.shop_id) {
-    return errorJson(c, 403, 'SHOP_MISMATCH', 'Station does not belong to the order shop.');
   }
 
   const doc = await m3Repo.getDocumentById(order.document_id);
@@ -912,6 +935,214 @@ agentRoute.get('/agent/jobs/:jobId/document', async (c) => {
       'X-Document-SHA256': computedHash,
       'Cache-Control': 'no-store',
     },
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Authenticated Agent Document Processing Bridge (M6-B)
+// ---------------------------------------------------------------------------
+
+agentRoute.post('/agent/documents/claim', async (c) => {
+  const rawBytes = new Uint8Array(await c.req.arrayBuffer());
+  const auth = await authenticateAgentRequest(c, rawBytes);
+  if ('response' in auth) return auth.response;
+
+  const m6Repo = new M6Repository(c.env.DB!);
+  const now = new Date();
+  const nowIso = now.toISOString();
+  await m6Repo.reclaimExpiredProcessingLeases(nowIso);
+
+  const leaseTtl = Math.max(
+    30,
+    Number.parseInt(c.env.LEASE_TTL_SECONDS ?? '', 10) || DEFAULT_LEASE_TTL_SECONDS,
+  );
+  const leaseToken = generateLeaseToken();
+  const leaseTokenHash = await sha256HexText(leaseToken);
+  const leaseExpiresAt = new Date(now.getTime() + leaseTtl * 1000).toISOString();
+
+  const claimed = await m6Repo.claimNextProcessingJob({
+    stationId: auth.station.id,
+    shopId: auth.station.shop_id,
+    leaseTokenHash,
+    leaseExpiresAt,
+    nowIso,
+  });
+
+  if (!claimed) {
+    return c.json({ job: null, requestId: c.get('requestId') });
+  }
+
+  return c.json({
+    job: {
+      processingJobId: claimed.id,
+      documentId: claimed.document_id,
+      shopId: claimed.shop_id,
+      documentSha256: claimed.document_sha256,
+      attemptCount: claimed.attempt_count,
+      leaseExpiresAt: claimed.lease_expires_at,
+    },
+    leaseToken,
+    downloadPath: `/api/v1/agent/documents/${claimed.document_id}/download`,
+    requestId: c.get('requestId'),
+  });
+});
+
+agentRoute.get('/agent/documents/:id/download', async (c) => {
+  if (!c.env.DOCUMENTS_BUCKET) {
+    return errorJson(c, 503, 'BINDINGS_UNAVAILABLE', 'Private R2 storage unavailable.');
+  }
+  const auth = await authenticateAgentRequest(c, new Uint8Array(0));
+  if ('response' in auth) return auth.response;
+
+  const documentId = c.req.param('id');
+  const m6Repo = new M6Repository(c.env.DB!);
+  const m3Repo = new M3Repository(c.env.DB!);
+  const procJob = await m6Repo.getProcessingJobByDocumentId(documentId);
+  if (!procJob) return errorJson(c, 404, 'PROCESSING_JOB_NOT_FOUND', 'Processing job not found.');
+
+  const nowIso = new Date().toISOString();
+  if (
+    procJob.shop_id !== auth.station.shop_id ||
+    procJob.claimed_by_station_id !== auth.station.id ||
+    procJob.status !== 'LEASED'
+  ) {
+    return errorJson(c, 403, 'PROCESSING_LEASE_DENIED', 'Document is not leased by this station.');
+  }
+
+  const leaseToken = c.req.header('x-lease-token')?.trim();
+  if (!leaseToken || !procJob.lease_token_hash) {
+    return errorJson(c, 403, 'MISSING_LEASE_TOKEN', 'Valid X-Lease-Token header is required.');
+  }
+  const leaseHash = await sha256HexText(leaseToken);
+  if (!timingSafeEqualHex(leaseHash, procJob.lease_token_hash)) {
+    return errorJson(c, 403, 'INVALID_LEASE_TOKEN', 'Lease token mismatch.');
+  }
+  if (!procJob.lease_expires_at || Date.parse(procJob.lease_expires_at) <= Date.parse(nowIso)) {
+    return errorJson(c, 409, 'LEASE_EXPIRED', 'Processing lease has expired.');
+  }
+
+  const doc = await m3Repo.getDocumentById(documentId);
+  if (!doc || doc.status === 'DELETED') {
+    return errorJson(c, 410, 'DOCUMENT_DELETED', 'Document is no longer available.');
+  }
+
+  const storage = new PrivateR2Storage(c.env.DOCUMENTS_BUCKET);
+  const bytes = await storage.getObjectBytes(doc.object_key);
+  if (!bytes) {
+    return errorJson(c, 404, 'OBJECT_NOT_FOUND', 'Document object missing from private storage.');
+  }
+
+  const computedHash = await sha256HexBytes(bytes);
+  if (computedHash.toLowerCase() !== procJob.document_sha256.toLowerCase()) {
+    return errorJson(c, 409, 'DOCUMENT_HASH_MISMATCH', 'Stored document hash mismatch.');
+  }
+
+  return new Response(bytes, {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/pdf',
+      'Content-Length': String(bytes.byteLength),
+      'X-Document-SHA256': computedHash,
+      'Cache-Control': 'no-store',
+    },
+  });
+});
+
+agentRoute.post('/agent/documents/:id/result', async (c) => {
+  const rawBytes = new Uint8Array(await c.req.arrayBuffer());
+  const auth = await authenticateAgentRequest(c, rawBytes);
+  if ('response' in auth) return auth.response;
+
+  let body: unknown;
+  try {
+    body = JSON.parse(new TextDecoder().decode(rawBytes));
+  } catch {
+    return errorJson(c, 400, 'INVALID_JSON', 'Request body must be valid JSON.');
+  }
+  const parsed = docProcessResultSchema.safeParse(body);
+  if (!parsed.success) {
+    return errorJson(c, 400, 'VALIDATION_ERROR', parsed.error.issues.map((i) => i.message).join('; '));
+  }
+
+  const documentId = c.req.param('id');
+  const m6Repo = new M6Repository(c.env.DB!);
+  const m3Repo = new M3Repository(c.env.DB!);
+  const procJob = await m6Repo.getProcessingJobByDocumentId(documentId);
+  if (!procJob || procJob.id !== parsed.data.processingJobId) {
+    return errorJson(c, 404, 'PROCESSING_JOB_NOT_FOUND', 'Processing job not found.');
+  }
+
+  const nowIso = new Date().toISOString();
+  if (
+    procJob.shop_id !== auth.station.shop_id ||
+    procJob.claimed_by_station_id !== auth.station.id
+  ) {
+    return errorJson(c, 403, 'PROCESSING_LEASE_DENIED', 'Processing job not owned by this station.');
+  }
+  if (procJob.status !== 'LEASED') {
+    return errorJson(c, 409, 'INVALID_STATE', `Processing job already in state '${procJob.status}'.`);
+  }
+
+  const leaseToken = c.req.header('x-lease-token')?.trim();
+  if (!leaseToken || !procJob.lease_token_hash) {
+    return errorJson(c, 403, 'MISSING_LEASE_TOKEN', 'Valid X-Lease-Token header is required.');
+  }
+  const leaseHash = await sha256HexText(leaseToken);
+  if (!timingSafeEqualHex(leaseHash, procJob.lease_token_hash)) {
+    return errorJson(c, 403, 'INVALID_LEASE_TOKEN', 'Lease token mismatch.');
+  }
+  if (!procJob.lease_expires_at || Date.parse(procJob.lease_expires_at) <= Date.parse(nowIso)) {
+    return errorJson(c, 409, 'LEASE_EXPIRED', 'Processing lease has expired.');
+  }
+  if (parsed.data.documentSha256.toLowerCase() !== procJob.document_sha256.toLowerCase()) {
+    return errorJson(c, 409, 'SHA256_MISMATCH', 'Reported SHA-256 does not match uploaded document.');
+  }
+  if (parsed.data.status === 'VALIDATED' && (!parsed.data.pageCount || parsed.data.pageCount < 1)) {
+    return errorJson(c, 400, 'MISSING_PAGE_COUNT', 'VALIDATED results require a positive pageCount.');
+  }
+
+  const resultHash = await sha256HexBytes(rawBytes);
+  const jobTargetStatus =
+    parsed.data.status === 'VALIDATED'
+      ? 'VALIDATED'
+      : parsed.data.status === 'REJECTED'
+        ? 'REJECTED'
+        : 'FAILED';
+
+  const completed = await m6Repo.completeProcessingJob({
+    jobId: procJob.id,
+    stationId: auth.station.id,
+    status: jobTargetStatus,
+    resultHash,
+    errorCode: parsed.data.errorCode ?? null,
+    errorMessage: parsed.data.errorMessage ?? null,
+    nowIso,
+  });
+  if (!completed) {
+    return errorJson(c, 409, 'RESULT_CONFLICT', 'Processing job result already recorded.');
+  }
+
+  const saved = await m3Repo.upsertDocumentProcessing({
+    documentId,
+    shopId: procJob.shop_id,
+    documentSha256: parsed.data.documentSha256.toLowerCase(),
+    status: parsed.data.status,
+    processorName: parsed.data.processorName,
+    pageCount: parsed.data.status === 'VALIDATED' ? (parsed.data.pageCount ?? null) : null,
+    pageDimensionsJson: JSON.stringify(parsed.data.pageDimensions),
+    isEncrypted: parsed.data.isEncrypted,
+    errorCode: parsed.data.errorCode ?? null,
+    errorMessage: parsed.data.errorMessage ?? null,
+    nowIso,
+  });
+
+  return c.json({
+    processingJobId: procJob.id,
+    documentId: saved.document_id,
+    status: saved.status,
+    pageCount: saved.page_count,
+    resultHash,
+    requestId: c.get('requestId'),
   });
 });
 

@@ -9,6 +9,30 @@ export type OrderStatus =
   | 'CANCELLED'
   | 'REFUNDED';
 
+export type PrintJobStatus =
+  | 'QUEUED'
+  | 'LEASED'
+  | 'ACKNOWLEDGED'
+  | 'DOWNLOADING'
+  | 'VALIDATING'
+  | 'SUBMITTING'
+  | 'SUBMITTED'
+  | 'SPOOLING'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'CANCELLED'
+  | 'UNKNOWN'
+  | 'RECONCILIATION_REQUIRED';
+
+export interface PrintJobStatusProjection {
+  jobId: string;
+  status: PrintJobStatus;
+  attemptCount: number;
+  spoolerJobId: string | null;
+  updatedAt: string;
+  completedAt: string | null;
+}
+
 export interface OrderInfo {
   orderId: string;
   shopId: string;
@@ -38,33 +62,46 @@ export interface OrderInfo {
   createdAt: string;
   updatedAt: string;
   printDispatched: boolean;
+  printJob?: PrintJobStatusProjection | null;
 }
 
 export interface OrderResponse {
   order: OrderInfo;
+  orderAccessToken?: string;
+  orderAccessTokenExpiresAt?: string;
   idempotentReplay?: boolean;
   requestId: string;
 }
 
-export function createOrder(input: {
-  shopId: string;
-  quoteId: string;
-  idempotencyKey: string;
-}): Promise<OrderResponse> {
+export function createOrder(
+  input: {
+    shopId: string;
+    quoteId: string;
+    idempotencyKey: string;
+  },
+  uploadToken: string,
+): Promise<OrderResponse> {
   return requestJson<OrderResponse>('/api/v1/orders', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${uploadToken}`,
+    },
     body: JSON.stringify(input),
   });
 }
 
 export function getOrder(
   orderId: string,
+  orderAccessToken: string,
   shopId?: string,
   signal?: AbortSignal,
 ): Promise<OrderResponse> {
   return requestJson<OrderResponse>(`/api/v1/orders/${encodeURIComponent(orderId)}`, {
     signal,
-    headers: shopId ? { 'X-Shop-Id': shopId } : undefined,
+    headers: {
+      Authorization: `Bearer ${orderAccessToken}`,
+      ...(shopId ? { 'X-Shop-Id': shopId } : {}),
+    },
   });
 }

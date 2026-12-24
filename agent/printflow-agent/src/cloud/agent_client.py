@@ -25,6 +25,20 @@ class AgentClientError(RuntimeError):
 
 
 @dataclass(frozen=True, slots=True)
+class ClaimedProcessingJob:
+    """Document-processing lease returned by ``POST /api/v1/agent/documents/claim``."""
+
+    processing_job_id: str
+    document_id: str
+    shop_id: str
+    document_sha256: str
+    attempt_count: int
+    lease_token: str
+    download_path: str
+    lease_expires_at: str
+
+
+@dataclass(frozen=True, slots=True)
 class LeasedJob:
     """Job lease returned by ``POST /api/v1/agent/poll``."""
 
@@ -106,6 +120,72 @@ class AuthenticatedAgentClient:
             except Exception as exc:
                 raise AgentClientError(resp.status_code, "HTTP_ERROR", resp.text) from exc
         return resp.json()  # type: ignore[no-any-return]
+
+    def claim_processing_job(self) -> ClaimedProcessingJob | None:
+        resp = self._signed_request("POST", "/api/v1/agent/documents/claim", payload={})
+        data = self._parse_json_or_raise(resp)
+        job = data.get("job")
+        if not job:
+            return None
+        return ClaimedProcessingJob(
+            processing_job_id=str(job["processingJobId"]),
+            document_id=str(job["documentId"]),
+            shop_id=str(job["shopId"]),
+            document_sha256=str(job["documentSha256"]),
+            attempt_count=int(job.get("attemptCount", 1)),
+            lease_token=str(data["leaseToken"]),
+            download_path=str(data["downloadPath"]),
+            lease_expires_at=str(job["leaseExpiresAt"]),
+        )
+
+    def download_processing_document(
+        self,
+        job: ClaimedProcessingJob,
+        *,
+        max_bytes: int = 25 * 1024 * 1024,
+        dest_dir: Path | None = None,
+    ) -> Path:
+        resp = self._signed_request(
+            "GET",
+            job.download_path,
+            extra_headers={"X-Lease-Token": job.lease_token},
+        )
+        if resp.status_code >= 400:
+            self._parse_json_or_raise(resp)
+        raw = resp.content
+        if len(raw) == 0:
+            raise AgentClientError(422, "EMPTY_FILE", "Downloaded document is empty.")
+        if len(raw) > max_bytes:
+            raise AgentClientError(413, "FILE_TOO_LARGE", "Downloaded document exceeds limit.")
+        actual_sha = sha256_hex_bytes(raw)
+        if actual_sha.lower() != job.document_sha256.lower():
+            raise AgentClientError(
+                409,
+                "DOCUMENT_HASH_MISMATCH",
+                "Downloaded document SHA-256 mismatch.",
+            )
+        target_dir = dest_dir if dest_dir is not None else Path(tempfile.gettempdir())
+        target_dir.mkdir(parents=True, exist_ok=True)
+        out_path = target_dir / f"printflow_proc_{job.document_id}.pdf"
+        out_path.write_bytes(raw)
+        return out_path
+
+    def submit_processing_result(
+        self,
+        job: ClaimedProcessingJob,
+        result_payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        payload = {
+            "processingJobId": job.processing_job_id,
+            **result_payload,
+        }
+        resp = self._signed_request(
+            "POST",
+            f"/api/v1/agent/documents/{job.document_id}/result",
+            payload=payload,
+            extra_headers={"X-Lease-Token": job.lease_token},
+        )
+        return self._parse_json_or_raise(resp)
 
     def poll(self) -> LeasedJob | None:
         resp = self._signed_request("POST", "/api/v1/agent/poll", payload={})

@@ -15,10 +15,12 @@ export interface PrintFlowState {
   upload: ActiveUploadState | null;
   quote: QuoteInfo | null;
   order: OrderInfo | null;
+  /** Individual student order bearer token (in-memory ONLY). */
+  orderAccessToken: string | null;
   setShopContext: (shop: ShopInfo, pricing: ShopPricing) => void;
   setUpload: (upload: ActiveUploadState | null) => void;
   setQuote: (quote: QuoteInfo | null) => void;
-  setOrder: (order: OrderInfo | null) => void;
+  setOrder: (order: OrderInfo | null, accessToken?: string | null) => void;
   resetWorkflow: () => void;
 }
 
@@ -29,17 +31,28 @@ export function PrintFlowProvider({ children }: { children: ReactNode }) {
   const [pricing, setPricing] = useState<ShopPricing | null>(null);
   const [upload, setUpload] = useState<ActiveUploadState | null>(null);
   const [quote, setQuote] = useState<QuoteInfo | null>(null);
-  const [order, setOrder] = useState<OrderInfo | null>(null);
+  const [order, setOrderState] = useState<OrderInfo | null>(null);
+  const [orderAccessToken, setOrderAccessToken] = useState<string | null>(null);
 
   const setShopContext = (nextShop: ShopInfo, nextPricing: ShopPricing) => {
     setShop(nextShop);
     setPricing(nextPricing);
   };
 
+  const setOrder = (nextOrder: OrderInfo | null, accessToken?: string | null) => {
+    setOrderState(nextOrder);
+    if (accessToken !== undefined) {
+      setOrderAccessToken(accessToken);
+    } else if (nextOrder === null) {
+      setOrderAccessToken(null);
+    }
+  };
+
   const resetWorkflow = () => {
     setUpload(null);
     setQuote(null);
-    setOrder(null);
+    setOrderState(null);
+    setOrderAccessToken(null);
   };
 
   return (
@@ -50,6 +63,7 @@ export function PrintFlowProvider({ children }: { children: ReactNode }) {
         upload,
         quote,
         order,
+        orderAccessToken,
         setShopContext,
         setUpload,
         setQuote,

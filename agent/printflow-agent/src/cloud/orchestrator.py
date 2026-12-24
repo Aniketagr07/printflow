@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from src.cloud.agent_client import AuthenticatedAgentClient, LeasedJob
+from src.cloud.agent_client import AuthenticatedAgentClient
+from src.conversion.processor import DocumentProcessor, LocalPdfDocumentProcessor
 from src.printing.engine import LocalPrintingEngine
 from src.printing.models import PrintSettings
 
@@ -33,16 +34,87 @@ class AgentJobOrchestrator:
         *,
         client: AuthenticatedAgentClient,
         engine: LocalPrintingEngine,
+        processor: DocumentProcessor | None = None,
         max_download_bytes: int = 25 * 1024 * 1024,
         temp_dir: Path | None = None,
     ) -> None:
         self.client = client
         self.engine = engine
+        self.processor = processor if processor is not None else LocalPdfDocumentProcessor()
         self.max_download_bytes = max_download_bytes
         self.temp_dir = temp_dir
 
+    def process_one_document(self) -> OrchestrationResult | None:
+        """Claim and validate one pending document using M3 LocalPdfDocumentProcessor."""
+        proc_job = self.client.claim_processing_job()
+        if proc_job is None:
+            return None
+
+        temp_pdf: Path | None = None
+        try:
+            temp_pdf = self.client.download_processing_document(
+                proc_job,
+                max_bytes=self.max_download_bytes,
+                dest_dir=self.temp_dir,
+            )
+            result = self.processor.process_document(
+                proc_job.document_id,
+                temp_pdf,
+                expected_sha256=proc_job.document_sha256,
+            )
+            self.client.submit_processing_result(
+                proc_job,
+                {
+                    "documentSha256": result.document_sha256 or proc_job.document_sha256,
+                    "status": result.status,
+                    "processorName": result.processor_name,
+                    "pageCount": result.page_count,
+                    "pageDimensions": [d.to_dict() for d in result.page_dimensions],
+                    "isEncrypted": result.is_encrypted,
+                    "errorCode": result.error_code,
+                    "errorMessage": result.error_message,
+                },
+            )
+            return OrchestrationResult(
+                polled=True,
+                job_id=proc_job.processing_job_id,
+                final_status=result.status,
+                error=result.error_message,
+            )
+        except Exception as exc:
+            LOGGER.error(
+                "Document processing failed safely.",
+                extra={"processing_job_id": proc_job.processing_job_id, "error": str(exc)},
+            )
+            try:
+                self.client.submit_processing_result(
+                    proc_job,
+                    {
+                        "documentSha256": proc_job.document_sha256,
+                        "status": "PROCESSING_FAILED",
+                        "processorName": "local-pypdf-validator-v1",
+                        "errorCode": "PROCESSOR_EXCEPTION",
+                        "errorMessage": str(exc)[:500],
+                    },
+                )
+            except Exception:
+                pass
+            return OrchestrationResult(
+                polled=True,
+                job_id=proc_job.processing_job_id,
+                final_status="PROCESSING_FAILED",
+                error=str(exc),
+            )
+        finally:
+            if temp_pdf is not None:
+                try:
+                    temp_pdf.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
     def run_once(self) -> OrchestrationResult:
-        """Poll once and safely process at most one leased print job."""
+        """Process at most one pending document, then poll and run one print job."""
+        self.process_one_document()
         job = self.client.poll()
         if job is None:
             return OrchestrationResult(polled=True, job_id=None, final_status="IDLE")

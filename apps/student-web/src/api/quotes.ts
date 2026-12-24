@@ -55,18 +55,24 @@ export interface QuoteResponse {
   requestId: string;
 }
 
-export function createQuote(input: {
-  shopId: string;
-  documentId: string;
-  copies: number;
-  colorMode: 'bw' | 'color';
-  paperSize: 'A4';
-  orientation: 'portrait' | 'landscape';
-  duplex: boolean;
-}): Promise<QuoteResponse> {
+export function createQuote(
+  input: {
+    shopId: string;
+    documentId: string;
+    copies: number;
+    colorMode: 'bw' | 'color';
+    paperSize: 'A4';
+    orientation: 'portrait' | 'landscape';
+    duplex: boolean;
+  },
+  uploadToken: string,
+): Promise<QuoteResponse> {
   return requestJson<QuoteResponse>('/api/v1/quotes', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${uploadToken}`,
+    },
     body: JSON.stringify(input),
   });
 }
@@ -74,10 +80,14 @@ export function createQuote(input: {
 export function getQuote(
   quoteId: string,
   shopId: string,
+  uploadToken: string,
   signal?: AbortSignal,
 ): Promise<QuoteResponse> {
   return requestJson<QuoteResponse>(`/api/v1/quotes/${encodeURIComponent(quoteId)}`, {
     signal,
-    headers: { 'X-Shop-Id': shopId },
+    headers: {
+      'X-Shop-Id': shopId,
+      Authorization: `Bearer ${uploadToken}`,
+    },
   });
 }

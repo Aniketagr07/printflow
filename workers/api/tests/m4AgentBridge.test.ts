@@ -166,7 +166,10 @@ async function createPaidOrder(
 
   const qRes = await app.request('/api/v1/quotes', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${created.uploadToken}`,
+    },
     body: JSON.stringify({
       shopId: 'DEMO-SHOP',
       documentId: created.documentId,
@@ -181,19 +184,28 @@ async function createPaidOrder(
 
   const oRes = await app.request('/api/v1/orders', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${created.uploadToken}`,
+    },
     body: JSON.stringify({
       shopId: 'DEMO-SHOP',
       quoteId: quote.quoteId,
       idempotencyKey: `idem_${crypto.randomUUID()}`,
     }),
   }, env);
-  const { order } = (await oRes.json()) as { order: { orderId: string } };
+  const { order, orderAccessToken } = (await oRes.json()) as {
+    order: { orderId: string };
+    orderAccessToken: string;
+  };
 
   if (pay) {
     const payInit = await app.request(`/api/v1/orders/${order.orderId}/mock-payment`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${orderAccessToken}`,
+      },
       body: JSON.stringify({ scenario: 'SUCCEEDED' }),
     }, env);
     const { localWebhookEnvelope } = (await payInit.json()) as {
@@ -245,7 +257,7 @@ describe('M4 Authenticated Agent Bridge & Security', () => {
 
     const { orderId, sha256 } = await createPaidOrder(app, env, 10, true);
 
-    // Dispatch paid order -> print job (idempotent)
+    // Dispatch paid order -> already auto-dispatched on verified webhook (idempotent 200)
     const disp1 = await app.request(`/api/v1/admin/orders/${orderId}/dispatch`, {
       method: 'POST',
       headers: {
@@ -254,8 +266,12 @@ describe('M4 Authenticated Agent Bridge & Security', () => {
       },
       body: JSON.stringify({ stationId: st.station.stationId }),
     }, env);
-    expect(disp1.status).toBe(201);
-    const { job: createdJob } = (await disp1.json()) as { job: { jobId: string } };
+    expect(disp1.status).toBe(200);
+    const { job: createdJob, idempotentReplay: disp1Replay } = (await disp1.json()) as {
+      job: { jobId: string };
+      idempotentReplay: boolean;
+    };
+    expect(disp1Replay).toBe(true);
 
     const disp2 = await app.request(`/api/v1/admin/orders/${orderId}/dispatch`, {
       method: 'POST',

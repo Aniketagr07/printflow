@@ -21,29 +21,33 @@ import {
 import { Button, Card, StatusBadge, StepIndicator } from '../components/ui';
 import { usePrintFlow } from '../context/PrintFlowContext';
 import { formatPaiseToInr } from '../lib/format';
-import { mapOrderStatus } from '../lib/statusMap';
+import { mapOrderStatus, mapPrintJobStatus } from '../lib/statusMap';
 
 export function OrderTrackingPage() {
   const { orderId = '' } = useParams();
   const queryClient = useQueryClient();
-  const { shop, resetWorkflow } = usePrintFlow();
+  const { shop, orderAccessToken, resetWorkflow } = usePrintFlow();
   const [simMessage, setSimMessage] = useState<string | null>(null);
 
   const orderQuery = useQuery({
     queryKey: ['order', orderId],
-    enabled: Boolean(orderId),
-    queryFn: ({ signal }) => getOrder(orderId, shop?.code, signal),
+    enabled: Boolean(orderId && orderAccessToken),
+    queryFn: ({ signal }) => getOrder(orderId, orderAccessToken!, shop?.code, signal),
     refetchInterval: (query) => {
-      const status = query.state.data?.order.status;
-      if (!status) return 4000;
-      return mapOrderStatus(status).isTerminal ? false : 4000;
+      const ord = query.state.data?.order;
+      if (!ord) return 4000;
+      const orderDone = mapOrderStatus(ord.status).isTerminal;
+      const printDone = ord.printJob
+        ? mapPrintJobStatus(ord.printJob.status).isTerminal
+        : ord.status !== 'PAID';
+      return orderDone && printDone ? false : 3000;
     },
     retry: 1,
   });
 
   const simulateMutation = useMutation({
     mutationFn: async (scenario: MockPaymentScenario) => {
-      const init = await initiateMockPayment(orderId, scenario);
+      const init = await initiateMockPayment(orderId, scenario, orderAccessToken!);
       const webhookRes = await deliverMockWebhook(init.localWebhookEnvelope);
       return { scenario, webhookRes };
     },
@@ -63,6 +67,22 @@ export function OrderTrackingPage() {
       );
     },
   });
+
+  if (!orderAccessToken) {
+    return (
+      <Card className="flex flex-col items-center gap-3 p-6 text-center">
+        <ShieldCheck className="h-8 w-8 text-amber-600" aria-hidden="true" />
+        <h1 className="text-lg font-semibold text-slate-900">Authorization required</h1>
+        <p className="text-sm text-slate-600">
+          For your privacy, orders cannot be viewed using an order ID alone. Order access
+          tokens are held only in memory for this session.
+        </p>
+        <Link to="/">
+          <Button>Start a new print order</Button>
+        </Link>
+      </Card>
+    );
+  }
 
   if (orderQuery.isLoading) {
     return (
@@ -135,6 +155,32 @@ export function OrderTrackingPage() {
           </dd>
         </dl>
       </Card>
+
+      {/* Separate Print Job Status Card (M6-D) */}
+      {order.status === 'PAID' && (
+        <Card className="flex flex-col gap-3 p-4 sm:p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-slate-900">Print status</h2>
+            {order.printJob ? (
+              <StatusBadge tone={mapPrintJobStatus(order.printJob.status).tone}>
+                {mapPrintJobStatus(order.printJob.status).label}
+              </StatusBadge>
+            ) : (
+              <StatusBadge tone="amber">Waiting for shop station</StatusBadge>
+            )}
+          </div>
+          <p className="text-xs text-slate-600">
+            {order.printJob
+              ? mapPrintJobStatus(order.printJob.status).description
+              : 'Payment is confirmed, and your order is waiting for an active shop station to receive the job.'}
+          </p>
+          {order.printJob?.spoolerJobId && (
+            <p className="font-mono text-[11px] text-slate-500">
+              Spooler ref: {order.printJob.spoolerJobId}
+            </p>
+          )}
+        </Card>
+      )}
 
       {/* Simulated Mock Checkout */}
       {canPay && (

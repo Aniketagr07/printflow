@@ -126,7 +126,10 @@ describe('M3 End-to-End Workflow & Security', () => {
       '/api/v1/quotes',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${doc.uploadToken}`,
+        },
         body: JSON.stringify({
           shopId: 'DEMO-SHOP',
           documentId: doc.documentId,
@@ -154,7 +157,10 @@ describe('M3 End-to-End Workflow & Security', () => {
       '/api/v1/orders',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${doc.uploadToken}`,
+        },
         body: JSON.stringify({
           shopId: 'DEMO-SHOP',
           quoteId: quote.quoteId,
@@ -166,18 +172,23 @@ describe('M3 End-to-End Workflow & Security', () => {
     expect(ordRes1.status).toBe(201);
     const ord1 = (await ordRes1.json()) as {
       order: { orderId: string; status: string; totalAmountPaise: number; printDispatched: boolean };
+      orderAccessToken: string;
       idempotentReplay: boolean;
     };
+    expect(ord1.orderAccessToken).toMatch(/^pford_/);
     expect(ord1.order.status).toBe('AWAITING_PAYMENT');
     expect(ord1.order.totalAmountPaise).toBe(4000);
     expect(ord1.order.printDispatched).toBe(false);
 
-    // Duplicate idempotency key returns same order
+    // Duplicate idempotency key returns same order WITHOUT re-disclosing raw token
     const ordResReplay = await app.request(
       '/api/v1/orders',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${doc.uploadToken}`,
+        },
         body: JSON.stringify({
           shopId: 'DEMO-SHOP',
           quoteId: quote.quoteId,
@@ -187,8 +198,13 @@ describe('M3 End-to-End Workflow & Security', () => {
       env,
     );
     expect(ordResReplay.status).toBe(200);
-    const replayBody = (await ordResReplay.json()) as { idempotentReplay: boolean; order: { orderId: string } };
+    const replayBody = (await ordResReplay.json()) as {
+      idempotentReplay: boolean;
+      orderAccessToken?: string;
+      order: { orderId: string };
+    };
     expect(replayBody.idempotentReplay).toBe(true);
+    expect(replayBody.orderAccessToken).toBeUndefined();
     expect(replayBody.order.orderId).toBe(ord1.order.orderId);
 
     // Second order consuming same quote with new idempotency key -> 409 QUOTE_ALREADY_CONSUMED
@@ -196,7 +212,10 @@ describe('M3 End-to-End Workflow & Security', () => {
       '/api/v1/orders',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${doc.uploadToken}`,
+        },
         body: JSON.stringify({
           shopId: 'DEMO-SHOP',
           quoteId: quote.quoteId,
@@ -212,7 +231,10 @@ describe('M3 End-to-End Workflow & Security', () => {
       `/api/v1/orders/${ord1.order.orderId}/mock-payment`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${ord1.orderAccessToken}`,
+        },
         body: JSON.stringify({ scenario: 'SUCCEEDED' }),
       },
       env,
@@ -224,7 +246,11 @@ describe('M3 End-to-End Workflow & Security', () => {
     };
     expect(payBody.paymentAttempt.isSimulated).toBe(true);
 
-    const checkBeforeWebhook = await app.request(`/api/v1/orders/${ord1.order.orderId}`, {}, env);
+    const checkBeforeWebhook = await app.request(
+      `/api/v1/orders/${ord1.order.orderId}`,
+      { headers: { Authorization: `Bearer ${ord1.orderAccessToken}` } },
+      env,
+    );
     const beforeData = (await checkBeforeWebhook.json()) as { order: { status: string } };
     expect(beforeData.order.status).toBe('AWAITING_PAYMENT');
 
@@ -299,7 +325,10 @@ describe('M3 End-to-End Workflow & Security', () => {
       '/api/v1/quotes',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${doc.uploadToken}`,
+        },
         body: JSON.stringify({
           shopId: 'DEMO-SHOP',
           documentId: doc.documentId,
@@ -317,7 +346,10 @@ describe('M3 End-to-End Workflow & Security', () => {
       '/api/v1/orders',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${doc.uploadToken}`,
+        },
         body: JSON.stringify({
           shopId: 'DEMO-SHOP',
           quoteId: quote.quoteId,
@@ -326,13 +358,19 @@ describe('M3 End-to-End Workflow & Security', () => {
       },
       env,
     );
-    const { order } = (await oRes.json()) as { order: { orderId: string } };
+    const { order, orderAccessToken } = (await oRes.json()) as {
+      order: { orderId: string };
+      orderAccessToken: string;
+    };
 
     const payInit = await app.request(
       `/api/v1/orders/${order.orderId}/mock-payment`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${orderAccessToken}`,
+        },
         body: JSON.stringify({ scenario: 'PENDING' }),
       },
       env,
@@ -490,7 +528,10 @@ describe('M3 End-to-End Workflow & Security', () => {
       '/api/v1/quotes',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${doc.uploadToken}`,
+        },
         body: JSON.stringify({
           shopId: 'DEMO-SHOP',
           documentId: doc.documentId,
@@ -505,7 +546,12 @@ describe('M3 End-to-End Workflow & Security', () => {
     // Cross-shop lookup denied
     const xshop = await app.request(
       `/api/v1/quotes/${quote.quoteId}`,
-      { headers: { 'X-Shop-Id': 'OTHER-02' } },
+      {
+        headers: {
+          Authorization: `Bearer ${doc.uploadToken}`,
+          'X-Shop-Id': 'OTHER-02',
+        },
+      },
       env,
     );
     expect(xshop.status).toBe(403);
@@ -519,7 +565,10 @@ describe('M3 End-to-End Workflow & Security', () => {
       '/api/v1/orders',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${doc.uploadToken}`,
+        },
         body: JSON.stringify({
           shopId: 'DEMO-SHOP',
           quoteId: quote.quoteId,
@@ -540,7 +589,10 @@ describe('M3 End-to-End Workflow & Security', () => {
       '/api/v1/quotes',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${doc.uploadToken}`,
+        },
         body: JSON.stringify({
           shopId: 'DEMO-SHOP',
           documentId: doc.documentId,
@@ -562,7 +614,10 @@ describe('M3 End-to-End Workflow & Security', () => {
       '/api/v1/quotes',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${doc.uploadToken}`,
+        },
         body: JSON.stringify({
           shopId: 'DEMO-SHOP',
           documentId: doc.documentId,
@@ -605,7 +660,11 @@ describe('M3 End-to-End Workflow & Security', () => {
     expect(newPriceRes.status).toBe(201);
 
     // Historical quote snapshot MUST remain unchanged (20000 paise)
-    const q1Reload = await app.request(`/api/v1/quotes/${q1.quoteId}`, {}, env);
+    const q1Reload = await app.request(
+      `/api/v1/quotes/${q1.quoteId}`,
+      { headers: { Authorization: `Bearer ${doc.uploadToken}` } },
+      env,
+    );
     const reloaded = (await q1Reload.json()) as {
       quote: { totalAmountPaise: number; pricingVersionId: string };
     };

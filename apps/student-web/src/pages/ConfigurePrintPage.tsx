@@ -65,15 +65,18 @@ export function ConfigurePrintPage() {
 
   const quoteMutation = useMutation({
     mutationFn: () =>
-      createQuote({
-        shopId: shop!.code,
-        documentId: upload!.session.documentId,
-        copies,
-        colorMode,
-        paperSize: 'A4',
-        orientation,
-        duplex,
-      }),
+      createQuote(
+        {
+          shopId: shop!.code,
+          documentId: upload!.session.documentId,
+          copies,
+          colorMode,
+          paperSize: 'A4',
+          orientation,
+          duplex,
+        },
+        upload!.uploadToken,
+      ),
     onSuccess: (res) => {
       setQuote(res.quote);
       setOrderIdempotencyKey(crypto.randomUUID());
@@ -82,13 +85,16 @@ export function ConfigurePrintPage() {
 
   const orderMutation = useMutation({
     mutationFn: () =>
-      createOrder({
-        shopId: shop!.code,
-        quoteId: quote!.quoteId,
-        idempotencyKey: orderIdempotencyKey,
-      }),
+      createOrder(
+        {
+          shopId: shop!.code,
+          quoteId: quote!.quoteId,
+          idempotencyKey: orderIdempotencyKey,
+        },
+        upload!.uploadToken,
+      ),
     onSuccess: (res) => {
-      setOrder(res.order);
+      setOrder(res.order, res.orderAccessToken ?? null);
       navigate(`/order/${encodeURIComponent(res.order.orderId)}`);
     },
   });
@@ -164,9 +170,8 @@ export function ConfigurePrintPage() {
 
         {!isValidated && !isRejected && (
           <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
-            Waiting for authoritative PDF validation &amp; page count from the trusted
-            processor (`POST /api/v1/documents/{upload.session.documentId}/process`).
-            Quotes unlock automatically once validated.
+            Waiting for the shop processing agent to validate your PDF and confirm
+            the authoritative page count. Quotes unlock automatically once complete.
           </div>
         )}
 

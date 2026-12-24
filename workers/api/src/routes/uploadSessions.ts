@@ -1,5 +1,6 @@
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
+import { M6Repository } from '../database/m6Repository';
 import {
   PrintFlowRepository,
   type UploadSessionRow,
@@ -658,6 +659,17 @@ uploadSessionsRoute.post('/:id/preflight', async (c) => {
     preflightResultJson: JSON.stringify(preflightPayload),
     nowIso,
   });
+
+  if (passed && session.sha256_hex) {
+    const m6Repo = new M6Repository(c.env.DB!);
+    await m6Repo.enqueueDocumentProcessingJob({
+      id: generateId('dproc'),
+      documentId: session.document_id,
+      shopId: session.shop_id,
+      documentSha256: session.sha256_hex,
+      nowIso,
+    });
+  }
 
   await deps.repo.appendAuditLog({
     shopId: session.shop_id,

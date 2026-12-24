@@ -26,6 +26,13 @@ export function generateUploadToken(): string {
   return `pfup_${bytesToBase64Url(bytes)}`;
 }
 
+/** Generate a CSPRNG individual student order access token (never log or store raw). */
+export function generateOrderAccessToken(): string {
+  const bytes = new Uint8Array(TOKEN_BYTE_LENGTH);
+  crypto.getRandomValues(bytes);
+  return `pford_${bytesToBase64Url(bytes)}`;
+}
+
 /** Generate an opaque prefixed identifier using Web Crypto UUIDv4. */
 export function generateId(prefix: string): string {
   return `${prefix}_${crypto.randomUUID().replace(/-/g, '')}`;

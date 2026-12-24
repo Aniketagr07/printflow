@@ -7,6 +7,8 @@ import {
   type PricingVersionRow,
   type QuoteRow,
 } from '../database/m3Repository';
+import { M4Repository } from '../database/m4Repository';
+import { M6Repository } from '../database/m6Repository';
 import { PrintFlowRepository } from '../database/repository';
 import { createRateLimiter } from '../middleware/rateLimit';
 import {
@@ -20,13 +22,64 @@ import {
 import {
   extractBearerToken,
   generateId,
+  generateOrderAccessToken,
   sha256HexText,
   timingSafeEqualHex,
 } from '../security/crypto';
 import type { ApiErrorResponse, AppEnv } from '../types';
 
 const DEFAULT_QUOTE_TTL_SECONDS = 600;
+const DEFAULT_ORDER_TOKEN_TTL_HOURS = 48;
 const mockProvider = new MockPaymentProvider();
+
+async function verifyDocumentUploadToken(
+  c: Context<AppEnv>,
+  baseRepo: PrintFlowRepository,
+  uploadSessionId: string,
+): Promise<Response | null> {
+  const token = extractBearerToken(c.req.header('authorization'));
+  if (!token) {
+    return errorJson(c, 401, 'UNAUTHORIZED', 'Bearer upload-session token is required.');
+  }
+  const session = await baseRepo.getUploadSession(uploadSessionId);
+  if (!session) {
+    return errorJson(c, 403, 'FORBIDDEN', 'Invalid upload-session authorization.');
+  }
+  const tokenHash = await sha256HexText(token);
+  if (!timingSafeEqualHex(tokenHash, session.token_hash)) {
+    return errorJson(c, 403, 'FORBIDDEN', 'Invalid upload-session token.');
+  }
+  return null;
+}
+
+async function verifyOrderAccessToken(
+  c: Context<AppEnv>,
+  m6Repo: M6Repository,
+  order: OrderRow,
+): Promise<Response | null> {
+  const token = extractBearerToken(c.req.header('authorization'));
+  if (!token) {
+    return errorJson(c, 401, 'UNAUTHORIZED', 'Bearer order access token is required.');
+  }
+  const stored = await m6Repo.getStudentOrderToken(order.id);
+  if (!stored) {
+    return errorJson(c, 403, 'FORBIDDEN', 'No valid access token exists for this order.');
+  }
+  const presentedHash = await sha256HexText(token);
+  if (!timingSafeEqualHex(presentedHash, stored.token_hash)) {
+    return errorJson(c, 403, 'FORBIDDEN', 'Invalid order access token.');
+  }
+  if (stored.shop_id !== order.shop_id) {
+    return errorJson(c, 403, 'SHOP_MISMATCH', 'Order token does not match order shop.');
+  }
+  if (stored.revoked_at !== null) {
+    return errorJson(c, 403, 'TOKEN_REVOKED', 'Order access token has been revoked.');
+  }
+  if (Date.parse(stored.expires_at) <= Date.now()) {
+    return errorJson(c, 410, 'TOKEN_EXPIRED', 'Order access token has expired.');
+  }
+  return null;
+}
 
 const processDocumentSchema = z.object({
   status: z.enum(['VALIDATED', 'REJECTED', 'PROCESSING_FAILED']),
@@ -512,6 +565,8 @@ m3Route.post('/quotes', async (c) => {
   if (!doc || doc.shop_id !== shop.id) {
     return errorJson(c, 404, 'DOCUMENT_NOT_FOUND', 'Document not found for this shop.');
   }
+  const uploadAuthErr = await verifyDocumentUploadToken(c, baseRepo, doc.upload_session_id);
+  if (uploadAuthErr) return uploadAuthErr;
   if (doc.status === 'DELETED') {
     return errorJson(c, 410, 'DOCUMENT_DELETED', 'Document has been deleted.');
   }
@@ -638,6 +693,13 @@ m3Route.get('/quotes/:id', async (c) => {
     return errorJson(c, 404, 'QUOTE_NOT_FOUND', 'Quote not found.');
   }
 
+  const doc = await m3Repo.getDocumentById(quote.document_id);
+  if (!doc) {
+    return errorJson(c, 404, 'DOCUMENT_NOT_FOUND', 'Quoted document not found.');
+  }
+  const uploadAuthErr = await verifyDocumentUploadToken(c, baseRepo, doc.upload_session_id);
+  if (uploadAuthErr) return uploadAuthErr;
+
   const shopHeader = c.req.header('x-shop-id')?.trim();
   if (shopHeader) {
     const shop = await baseRepo.findActiveShop(shopHeader);
@@ -718,6 +780,8 @@ m3Route.post('/orders', async (c) => {
   if (!doc || doc.status === 'DELETED') {
     return errorJson(c, 409, 'DOCUMENT_UNAVAILABLE', 'Quoted document is no longer available.');
   }
+  const uploadAuthErr = await verifyDocumentUploadToken(c, baseRepo, doc.upload_session_id);
+  if (uploadAuthErr) return uploadAuthErr;
   if (doc.sha256_hex && doc.sha256_hex.toLowerCase() !== quote.document_sha256.toLowerCase()) {
     return errorJson(
       c,
@@ -738,6 +802,23 @@ m3Route.post('/orders', async (c) => {
     return errorJson(c, 409, 'QUOTE_ALREADY_CONSUMED', 'Quote has already been consumed.');
   }
 
+  // Issue independent high-entropy student order access token (returned ONCE, hashed in D1).
+  const m6Repo = new M6Repository(c.env.DB);
+  const rawOrderToken = generateOrderAccessToken();
+  const orderTokenHash = await sha256HexText(rawOrderToken);
+  const orderTokenExpiresAt = new Date(
+    Date.now() + DEFAULT_ORDER_TOKEN_TTL_HOURS * 3600 * 1000,
+  ).toISOString();
+
+  await m6Repo.createStudentOrderToken({
+    id: generateId('sat'),
+    orderId: created.order.id,
+    shopId: shop.id,
+    tokenHash: orderTokenHash,
+    expiresAt: orderTokenExpiresAt,
+    nowIso,
+  });
+
   await baseRepo.appendAuditLog({
     shopId: shop.id,
     actorType: 'STUDENT',
@@ -755,6 +836,8 @@ m3Route.post('/orders', async (c) => {
   return c.json(
     {
       order: serializeOrder(created.order),
+      orderAccessToken: rawOrderToken,
+      orderAccessTokenExpiresAt: orderTokenExpiresAt,
       idempotentReplay: false,
       requestId: c.get('requestId'),
     },
@@ -771,11 +854,16 @@ m3Route.get('/orders/:id', async (c) => {
   }
 
   const m3Repo = new M3Repository(c.env.DB);
+  const m4Repo = new M4Repository(c.env.DB);
+  const m6Repo = new M6Repository(c.env.DB);
   const baseRepo = new PrintFlowRepository(c.env.DB);
   const order = await m3Repo.getOrderById(c.req.param('id'));
   if (!order) {
     return errorJson(c, 404, 'ORDER_NOT_FOUND', 'Order not found.');
   }
+
+  const tokenErr = await verifyOrderAccessToken(c, m6Repo, order);
+  if (tokenErr) return tokenErr;
 
   const shopHeader = c.req.header('x-shop-id')?.trim();
   if (shopHeader) {
@@ -785,7 +873,24 @@ m3Route.get('/orders/:id', async (c) => {
     }
   }
 
-  return c.json({ order: serializeOrder(order), requestId: c.get('requestId') });
+  // Safe, token-authorized print-job status projection (no internal secrets or R2 keys).
+  const printJob = await m4Repo.getJobByOrderId(order.id);
+  const orderPayload = {
+    ...serializeOrder(order),
+    printDispatched: printJob !== null,
+    printJob: printJob
+      ? {
+          jobId: printJob.id,
+          status: printJob.status,
+          attemptCount: printJob.attempt_count,
+          spoolerJobId: printJob.spooler_job_id,
+          updatedAt: printJob.updated_at,
+          completedAt: printJob.completed_at,
+        }
+      : null,
+  };
+
+  return c.json({ order: orderPayload, requestId: c.get('requestId') });
 });
 
 /**
@@ -821,11 +926,15 @@ m3Route.post('/orders/:id/mock-payment', async (c) => {
   }
 
   const m3Repo = new M3Repository(c.env.DB);
+  const m6Repo = new M6Repository(c.env.DB);
   const baseRepo = new PrintFlowRepository(c.env.DB);
   const order = await m3Repo.getOrderById(c.req.param('id'));
   if (!order) {
     return errorJson(c, 404, 'ORDER_NOT_FOUND', 'Order not found.');
   }
+
+  const tokenErr = await verifyOrderAccessToken(c, m6Repo, order);
+  if (tokenErr) return tokenErr;
   if (order.status === 'PAID') {
     return errorJson(c, 409, 'ORDER_ALREADY_PAID', 'Order is already PAID.');
   }
@@ -1060,6 +1169,74 @@ m3Route.post('/webhooks/mock-payment', async (c) => {
     nowIso,
   });
 
+  // M6-C: Automatically dispatch exactly one M4 print job on verified payment.succeeded.
+  let printDispatched = false;
+  let dispatchStatus: 'DISPATCHED' | 'ALREADY_DISPATCHED' | 'PENDING_NO_STATION' | 'NOT_APPLICABLE' =
+    'NOT_APPLICABLE';
+  let dispatchedJobId: string | null = null;
+
+  if (event.eventType === 'payment.succeeded' && applied.order.status === 'PAID') {
+    const m4Repo = new M4Repository(c.env.DB);
+    const m6Repo = new M6Repository(c.env.DB);
+    const existingJob = await m4Repo.getJobByOrderId(applied.order.id);
+    if (existingJob) {
+      printDispatched = true;
+      dispatchStatus = 'ALREADY_DISPATCHED';
+      dispatchedJobId = existingJob.id;
+    } else {
+      const station = await m6Repo.findFirstActiveStationForShop(applied.order.shop_id);
+      if (!station) {
+        dispatchStatus = 'PENDING_NO_STATION';
+        await baseRepo.appendAuditLog({
+          shopId: applied.order.shop_id,
+          actorType: 'SYSTEM',
+          eventType: 'order.dispatch_pending_no_station',
+          resourceType: 'order',
+          resourceId: applied.order.id,
+          requestId: c.get('requestId'),
+          outcome: 'SUCCESS',
+        });
+      } else {
+        const snapshot = JSON.parse(applied.order.pricing_snapshot_json) as {
+          copies: number;
+          colorMode: 'bw' | 'color';
+          paperSize: 'A4' | 'A3';
+          orientation: 'portrait' | 'landscape';
+          duplex: boolean;
+        };
+        try {
+          const createdJob = await m4Repo.createPrintJobFromPaidOrder({
+            jobId: generateId('pjob'),
+            orderId: applied.order.id,
+            shopId: applied.order.shop_id,
+            stationId: station.id,
+            documentId: applied.order.document_id,
+            documentSha256: applied.order.document_sha256,
+            printSettingsJson: JSON.stringify({
+              copies: snapshot.copies,
+              colorMode: snapshot.colorMode,
+              paperSize: snapshot.paperSize,
+              orientation: snapshot.orientation,
+              duplex: snapshot.duplex,
+            }),
+            nowIso,
+          });
+          printDispatched = true;
+          dispatchStatus = 'DISPATCHED';
+          dispatchedJobId = createdJob.id;
+        } catch {
+          // Concurrent webhook race protected by UNIQUE(order_id)
+          const concurrent = await m4Repo.getJobByOrderId(applied.order.id);
+          if (concurrent) {
+            printDispatched = true;
+            dispatchStatus = 'ALREADY_DISPATCHED';
+            dispatchedJobId = concurrent.id;
+          }
+        }
+      }
+    }
+  }
+
   await baseRepo.appendAuditLog({
     shopId: order.shop_id,
     actorType: 'SYSTEM',
@@ -1073,7 +1250,9 @@ m3Route.post('/webhooks/mock-payment', async (c) => {
       orderStatus: applied.order.status,
       attemptStatus: applied.attempt.status,
       isSimulated: true,
-      printDispatched: false,
+      printDispatched,
+      dispatchStatus,
+      dispatchedJobId,
     },
   });
 
@@ -1081,10 +1260,12 @@ m3Route.post('/webhooks/mock-payment', async (c) => {
     received: true,
     idempotentReplay: false,
     eventId: event.eventId,
-    order: serializeOrder(applied.order),
+    order: { ...serializeOrder(applied.order), printDispatched },
     paymentAttemptStatus: applied.attempt.status,
     isSimulated: true,
-    printDispatched: false,
+    printDispatched,
+    dispatchStatus,
+    printJobId: dispatchedJobId,
     requestId: c.get('requestId'),
   });
 });

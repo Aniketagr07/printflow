@@ -41,12 +41,16 @@ export interface MockWebhookResponse {
 export function initiateMockPayment(
   orderId: string,
   scenario: MockPaymentScenario,
+  orderAccessToken: string,
 ): Promise<InitiateMockPaymentResponse> {
   return requestJson<InitiateMockPaymentResponse>(
     `/api/v1/orders/${encodeURIComponent(orderId)}/mock-payment`,
     {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${orderAccessToken}`,
+      },
       body: JSON.stringify({ scenario }),
     },
   );
