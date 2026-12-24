@@ -16,17 +16,22 @@ const { DatabaseSync } = require('node:sqlite') as {
 
 type SqliteDb = InstanceType<typeof DatabaseSync>;
 
-const MIGRATION_PATH = resolve(
+const MIGRATION_0001_PATH = resolve(
   process.cwd(),
   'migrations',
   '0001_m2_core_schema.sql',
+);
+const MIGRATION_0002_PATH = resolve(
+  process.cwd(),
+  'migrations',
+  '0002_m3_processing_pricing_orders_payments.sql',
 );
 
 export function createTestD1(): { db: D1Database; rawDb: SqliteDb } {
   const rawDb = new DatabaseSync(':memory:');
   rawDb.exec('PRAGMA foreign_keys = ON;');
-  const migrationSql = readFileSync(MIGRATION_PATH, 'utf8');
-  rawDb.exec(migrationSql);
+  rawDb.exec(readFileSync(MIGRATION_0001_PATH, 'utf8'));
+  rawDb.exec(readFileSync(MIGRATION_0002_PATH, 'utf8'));
 
   const makeStatement = (sql: string, boundArgs: unknown[] = []) => ({
     bind(...args: unknown[]) {
@@ -168,4 +173,23 @@ export function seedShop(
        VALUES (?, ?, ?, 'ACTIVE', 'INR', ?, ?)`,
     )
     .run(id, code, name, now, now);
+}
+
+export function seedDemoPricing(
+  rawDb: SqliteDb,
+  shopId = 'shop_demo_local',
+  id = 'prc_demo_v1',
+): void {
+  const now = new Date().toISOString();
+  rawDb
+    .prepare(
+      `INSERT INTO pricing_versions (
+        id, shop_id, version_number, label, currency,
+        a4_bw_per_page_paise, a4_color_per_page_paise,
+        a3_bw_per_page_paise, a3_color_per_page_paise,
+        duplex_policy, duplex_discount_per_sheet_paise,
+        service_fee_paise, min_order_paise, is_active, is_demo, created_at
+      ) VALUES (?, ?, 1, 'DEMO Local Pricing v1', 'INR', 200, 1000, 500, 2000, 'PER_IMPRESSION_DISCOUNT', 50, 0, 500, 1, 1, ?)`,
+    )
+    .run(id, shopId, now);
 }

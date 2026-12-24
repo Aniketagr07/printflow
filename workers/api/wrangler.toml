@@ -1,6 +1,6 @@
-# PrintFlow API — Local Development Configuration (M2)
+# PrintFlow API — Local Development Configuration (M3)
 # WARNING: Strictly LOCAL development bindings only (₹0 Zero-Cost Policy).
-# Do NOT commit production Cloudflare account IDs, database IDs, bucket names, or secrets here.
+# Do NOT commit production Cloudflare account IDs, database IDs, bucket names, or real secrets here.
 
 name = "printflow-api-local"
 main = "src/index.ts"
@@ -16,23 +16,18 @@ UPLOAD_SESSION_TTL_SECONDS = "900"
 DOCUMENT_RETENTION_HOURS = "24"
 RATE_LIMIT_MAX_REQUESTS = "60"
 RATE_LIMIT_WINDOW_SECONDS = "60"
+QUOTE_TTL_SECONDS = "600"
+PAYMENT_PROVIDER = "mock"
+# Local-only placeholder values. Use .dev.vars (gitignored) for overrides.
+INTERNAL_PROCESSOR_SECRET = "local-dev-only-processor-secret-change-me"
+MOCK_PAYMENT_WEBHOOK_SECRET = "local-dev-only-mock-webhook-secret-change-me"
 
-# Local D1 (SQLite) binding — used with `wrangler dev --local` and `wrangler d1 ... --local`.
-# Placeholder UUID only; never deploy remotely without explicit authorization.
 [[d1_databases]]
 binding = "DB"
 database_name = "printflow-local"
 database_id = "00000000-0000-0000-0000-000000000000"
 migrations_dir = "migrations"
 
-# Local R2 private document storage binding — emulated locally by Wrangler.
 [[r2_buckets]]
 binding = "DOCUMENTS_BUCKET"
 bucket_name = "printflow-documents-local"
-
-# ---------------------------------------------------------------------------
-# Cloudflare Queues Binding Placeholder (M3+ / optional local)
-# ---------------------------------------------------------------------------
-# [[queues.producers]]
-# binding = "PRINT_JOBS_QUEUE"
-# queue = "printflow-jobs-local"

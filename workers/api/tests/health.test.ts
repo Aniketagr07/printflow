@@ -88,7 +88,7 @@ describe('PrintFlow API health & version routes', () => {
 
     expect(body.apiVersion).toBe('v1');
     expect(body.status).toBe('active');
-    expect(body.milestone).toBe('M2');
+    expect(body.milestone).toBe('M3');
     expect(body.implementedRoutes).toContain('POST /api/v1/upload-sessions');
     expect(Object.keys(body.plannedRouteGroups)).toEqual([
       'student',

@@ -3,6 +3,7 @@ import { cors } from 'hono/cors';
 import { errorHandler } from './middleware/errorHandler';
 import { requestLogger } from './middleware/requestLogger';
 import { healthRoute } from './routes/health';
+import { m3Route } from './routes/m3';
 import { uploadSessionsRoute } from './routes/uploadSessions';
 import { v1Route } from './routes/v1';
 import type { ApiErrorResponse, AppEnv, Bindings } from './types';
@@ -39,7 +40,14 @@ export function createApp(): Hono<AppEnv> {
         return origin && allowed.includes(origin) ? origin : '';
       },
       allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-      allowHeaders: ['Content-Type', 'Authorization', 'X-Request-Id', 'X-Shop-Id'],
+      allowHeaders: [
+        'Content-Type',
+        'Authorization',
+        'X-Request-Id',
+        'X-Shop-Id',
+        'X-Internal-Adapter-Key',
+        'X-Mock-Payment-Signature',
+      ],
       exposeHeaders: ['X-Request-Id', 'X-RateLimit-Limit', 'X-RateLimit-Remaining', 'Retry-After'],
       maxAge: 600,
     }),
@@ -48,6 +56,7 @@ export function createApp(): Hono<AppEnv> {
   app.route('/health', healthRoute);
   app.route('/api/v1', v1Route);
   app.route('/api/v1/upload-sessions', uploadSessionsRoute);
+  app.route('/api/v1', m3Route);
 
   app.notFound((c) => {
     const body: ApiErrorResponse = {

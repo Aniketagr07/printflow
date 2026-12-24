@@ -5,13 +5,13 @@ export const v1Route = new Hono<AppEnv>();
 
 /**
  * GET /api/v1
- * Returns API version metadata, implemented M2 routes, and planned M3+ route groups.
+ * Returns API version metadata, implemented M2/M3 routes, and planned M4+ route groups.
  */
 v1Route.get('/', (c) => {
   return c.json({
     apiVersion: c.env.API_VERSION ?? 'v1',
     status: 'active',
-    milestone: 'M2',
+    milestone: 'M3',
     service: c.env.APP_NAME ?? 'PrintFlow API',
     timestamp: new Date().toISOString(),
     implementedRoutes: [
@@ -23,20 +23,25 @@ v1Route.get('/', (c) => {
       'GET /api/v1/upload-sessions/:id',
       'POST /api/v1/upload-sessions/:id/preflight',
       'DELETE /api/v1/upload-sessions/:id',
+      'POST /api/v1/documents/:id/process',
+      'GET /api/v1/documents/:id/processing',
+      'GET /api/v1/shops/:shopId/pricing',
+      'POST /api/v1/shops/:shopId/pricing',
+      'POST /api/v1/quotes',
+      'GET /api/v1/quotes/:id',
+      'POST /api/v1/orders',
+      'GET /api/v1/orders/:id',
+      'POST /api/v1/orders/:id/mock-payment',
+      'POST /api/v1/webhooks/mock-payment',
     ],
     plannedRouteGroups: {
       student: [
         'GET /api/v1/shops/:shopId',
-        'POST /api/v1/documents',
-        'POST /api/v1/documents/:documentId/preflight',
-        'POST /api/v1/quotes',
-        'POST /api/v1/jobs',
         'GET /api/v1/jobs/:jobId/status',
       ],
       payments: [
-        'POST /api/v1/payments/create',
-        'POST /api/v1/payments/webhook',
-        'GET /api/v1/payments/:paymentId',
+        'POST /api/v1/payments/create (future real provider decision)',
+        'POST /api/v1/payments/webhook (future real provider decision)',
       ],
       agent: [
         'POST /api/v1/agent/register',

@@ -1,15 +1,15 @@
 /**
  * Cloudflare Worker environment bindings and per-request Hono variables.
  *
- * M2 wires optional local D1 (`DB`) and private R2 (`DOCUMENTS_BUCKET`) bindings
- * with clean fallbacks so unit tests and M0 checks continue to run cleanly.
+ * M3 uses local D1 (`DB`), private local R2 (`DOCUMENTS_BUCKET`), and
+ * simulated mock payments only (₹0 Zero-Cost Policy).
  */
 export interface Bindings {
-  /** Cloudflare D1 (SQLite) database binding (local in M2). */
+  /** Cloudflare D1 (SQLite) database binding (local in M2/M3). */
   DB?: D1Database;
-  /** Cloudflare R2 private document storage bucket binding (local in M2). */
+  /** Cloudflare R2 private document storage bucket binding (local in M2/M3). */
   DOCUMENTS_BUCKET?: R2Bucket;
-  /** Cloudflare Queue producer for print job dispatch (wired in M3+). */
+  /** Cloudflare Queue producer for future print job dispatch (M4+). */
   PRINT_JOBS_QUEUE?: Queue;
 
   /** Deployment environment name: development | staging | production. */
@@ -31,6 +31,15 @@ export interface Bindings {
   RATE_LIMIT_MAX_REQUESTS?: string;
   /** Fixed-window rate limit window length in seconds (default: 60). */
   RATE_LIMIT_WINDOW_SECONDS?: string;
+
+  /** Quote validity TTL in seconds (default: 600 / 10 min). */
+  QUOTE_TTL_SECONDS?: string;
+  /** Payment provider identifier (always "mock" in M3). */
+  PAYMENT_PROVIDER?: string;
+  /** Shared secret protecting internal/local document processing & pricing admin endpoints. */
+  INTERNAL_PROCESSOR_SECRET?: string;
+  /** HMAC-SHA256 signing secret for the simulated mock payment webhook. */
+  MOCK_PAYMENT_WEBHOOK_SECRET?: string;
 }
 
 /** Per-request context variables set by middleware. */
