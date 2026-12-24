@@ -4,7 +4,7 @@
 env: development
 shop_id: shop-example-001
 station_id: station-example-01
-api_base_url: http://127.0.0.1:8000
+api_base_url: http://127.0.0.1:8787
 sqlite_path: data/printflow_ledger.db
 log_level: INFO
 poll_interval_seconds: 5.0

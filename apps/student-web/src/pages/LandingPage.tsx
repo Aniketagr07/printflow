@@ -25,7 +25,7 @@ function resolveShopContext(rawShop: string | null): ShopContext {
     };
   }
   return {
-    shopCode: env.VITE_DEFAULT_SHOP_CODE,
+    shopCode: env.VITE_DEFAULT_SHOP_ID,
     isDemoFallback: true,
   };
 }

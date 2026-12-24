@@ -37,7 +37,7 @@ class AgentSettings(BaseSettings):
         description="Unique identifier of this print station.",
     )
     api_base_url: str = Field(
-        default="http://127.0.0.1:8000",
+        default="http://127.0.0.1:8787",
         min_length=1,
         description="Base URL of the PrintFlow backend API.",
     )

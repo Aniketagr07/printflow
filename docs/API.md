@@ -13,7 +13,8 @@
     "error": {
       "code": "STRING_ERROR_CODE",
       "message": "Human-readable message",
-      "request_id": "req_01J..."
+      "requestId": "req_01J...",
+      "timestamp": "2026-12-24T17:51:58.000Z"
     }
   }
   ```

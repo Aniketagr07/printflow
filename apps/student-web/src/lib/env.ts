@@ -12,7 +12,7 @@ const frontendEnvSchema = z.object({
     .url('VITE_API_BASE_URL must be a valid URL')
     .default('http://127.0.0.1:8787'),
   VITE_APP_NAME: z.string().min(1).default('PrintFlow'),
-  VITE_DEFAULT_SHOP_CODE: z.string().min(1).default('DEMO-SHOP'),
+  VITE_DEFAULT_SHOP_ID: z.string().min(1).default('DEMO-SHOP'),
   VITE_APP_ENV: z
     .enum(['development', 'staging', 'production'])
     .default('development'),
@@ -21,7 +21,7 @@ const frontendEnvSchema = z.object({
 const rawEnv = {
   VITE_API_BASE_URL: import.meta.env.VITE_API_BASE_URL || undefined,
   VITE_APP_NAME: import.meta.env.VITE_APP_NAME || undefined,
-  VITE_DEFAULT_SHOP_CODE: import.meta.env.VITE_DEFAULT_SHOP_CODE || undefined,
+  VITE_DEFAULT_SHOP_ID: import.meta.env.VITE_DEFAULT_SHOP_ID || undefined,
   VITE_APP_ENV: import.meta.env.VITE_APP_ENV || undefined,
 };
 
