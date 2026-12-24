@@ -58,6 +58,18 @@ export interface DocumentProcessingRow {
   updated_at: string;
 }
 
+export interface PricingTierRow {
+  id: string;
+  pricing_version_id: string;
+  paper_size: 'A4' | 'A3';
+  color_mode: 'bw' | 'color';
+  duplex: number;
+  min_pages: number;
+  max_pages: number | null;
+  rate_per_page_side_paise: number;
+  created_at: string;
+}
+
 export interface PricingVersionRow {
   id: string;
   shop_id: string;
@@ -266,21 +278,35 @@ export class M3Repository {
     return row ?? null;
   }
 
+  async getPricingTiers(pricingVersionId: string): Promise<PricingTierRow[]> {
+    const res = await this.db
+      .prepare(
+        `SELECT * FROM pricing_tiers
+         WHERE pricing_version_id = ?
+         ORDER BY paper_size, color_mode, duplex, min_pages`,
+      )
+      .bind(pricingVersionId)
+      .all<PricingTierRow>();
+    return res.results ?? [];
+  }
+
   async createPricingVersion(input: {
     shopId: string;
     label: string;
     currency: string;
-    a4BwPerPagePaise: number;
-    a4ColorPerPagePaise: number;
-    a3BwPerPagePaise: number;
-    a3ColorPerPagePaise: number;
-    duplexPolicy: DuplexPolicy;
-    duplexDiscountPerSheetPaise: number;
+    tiers: Array<{
+      paperSize: 'A4' | 'A3';
+      colorMode: 'bw' | 'color';
+      duplex: boolean;
+      minPages: number;
+      maxPages: number | null;
+      ratePerPageSidePaise: number;
+    }>;
     serviceFeePaise: number;
     minOrderPaise: number;
     isDemo: boolean;
     nowIso: string;
-  }): Promise<PricingVersionRow> {
+  }): Promise<{ pricing: PricingVersionRow; tiers: PricingTierRow[] }> {
     const latest = await this.db
       .prepare(
         `SELECT COALESCE(MAX(version_number), 0) AS max_ver
@@ -293,7 +319,7 @@ export class M3Repository {
     const nextVersion = Number(latest?.max_ver ?? 0) + 1;
     const id = generateId('prc');
 
-    await this.db.batch([
+    const statements: D1PreparedStatement[] = [
       this.db
         .prepare(`UPDATE pricing_versions SET is_active = 0 WHERE shop_id = ? AND is_active = 1`)
         .bind(input.shopId),
@@ -305,7 +331,7 @@ export class M3Repository {
             a3_bw_per_page_paise, a3_color_per_page_paise,
             duplex_policy, duplex_discount_per_sheet_paise,
             service_fee_paise, min_order_paise, is_active, is_demo, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, 'PER_IMPRESSION', 0, ?, ?, 1, ?, ?)`,
         )
         .bind(
           id,
@@ -313,25 +339,45 @@ export class M3Repository {
           nextVersion,
           input.label,
           input.currency,
-          input.a4BwPerPagePaise,
-          input.a4ColorPerPagePaise,
-          input.a3BwPerPagePaise,
-          input.a3ColorPerPagePaise,
-          input.duplexPolicy,
-          input.duplexDiscountPerSheetPaise,
           input.serviceFeePaise,
           input.minOrderPaise,
           input.isDemo ? 1 : 0,
           input.nowIso,
         ),
-    ]);
+    ];
+
+    for (const tier of input.tiers) {
+      statements.push(
+        this.db
+          .prepare(
+            `INSERT INTO pricing_tiers (
+              id, pricing_version_id, paper_size, color_mode, duplex,
+              min_pages, max_pages, rate_per_page_side_paise, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .bind(
+            generateId('pt'),
+            id,
+            tier.paperSize,
+            tier.colorMode,
+            tier.duplex ? 1 : 0,
+            tier.minPages,
+            tier.maxPages,
+            tier.ratePerPageSidePaise,
+            input.nowIso,
+          ),
+      );
+    }
+
+    await this.db.batch(statements);
 
     const created = await this.db
       .prepare(`SELECT * FROM pricing_versions WHERE id = ? LIMIT 1`)
       .bind(id)
       .first<PricingVersionRow>();
     if (!created) throw new Error('Failed to load created pricing version.');
-    return created;
+    const tiers = await this.getPricingTiers(created.id);
+    return { pricing: created, tiers };
   }
 
   async createQuote(input: {

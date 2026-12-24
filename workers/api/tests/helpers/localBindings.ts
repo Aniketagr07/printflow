@@ -26,12 +26,18 @@ const MIGRATION_0002_PATH = resolve(
   'migrations',
   '0002_m3_processing_pricing_orders_payments.sql',
 );
+const MIGRATION_0003_PATH = resolve(
+  process.cwd(),
+  'migrations',
+  '0003_m3_official_a4_rate_card.sql',
+);
 
 export function createTestD1(): { db: D1Database; rawDb: SqliteDb } {
   const rawDb = new DatabaseSync(':memory:');
   rawDb.exec('PRAGMA foreign_keys = ON;');
   rawDb.exec(readFileSync(MIGRATION_0001_PATH, 'utf8'));
   rawDb.exec(readFileSync(MIGRATION_0002_PATH, 'utf8'));
+  rawDb.exec(readFileSync(MIGRATION_0003_PATH, 'utf8'));
 
   const makeStatement = (sql: string, boundArgs: unknown[] = []) => ({
     bind(...args: unknown[]) {
@@ -178,7 +184,7 @@ export function seedShop(
 export function seedDemoPricing(
   rawDb: SqliteDb,
   shopId = 'shop_demo_local',
-  id = 'prc_demo_v1',
+  id = 'prc_demo_v2_official_a4',
 ): void {
   const now = new Date().toISOString();
   rawDb
@@ -189,7 +195,33 @@ export function seedDemoPricing(
         a3_bw_per_page_paise, a3_color_per_page_paise,
         duplex_policy, duplex_discount_per_sheet_paise,
         service_fee_paise, min_order_paise, is_active, is_demo, created_at
-      ) VALUES (?, ?, 1, 'DEMO Local Pricing v1', 'INR', 200, 1000, 500, 2000, 'PER_IMPRESSION_DISCOUNT', 50, 0, 500, 1, 1, ?)`,
+      ) VALUES (?, ?, 2, 'Official A4 Rate Card v2', 'INR', 200, 1000, 0, 0, 'PER_IMPRESSION', 0, 0, 0, 1, 0, ?)`,
     )
     .run(id, shopId, now);
+
+  const insertTier = rawDb.prepare(
+    `INSERT INTO pricing_tiers (
+      id, pricing_version_id, paper_size, color_mode, duplex,
+      min_pages, max_pages, rate_per_page_side_paise, created_at
+    ) VALUES (?, ?, 'A4', ?, ?, ?, ?, ?, ?)`,
+  );
+
+  const tiers: Array<[string, 'color' | 'bw', number, number, number | null, number]> = [
+    ['cs1', 'color', 0, 1, 10, 1000],
+    ['cs2', 'color', 0, 11, 100, 900],
+    ['cs3', 'color', 0, 101, null, 700],
+    ['bws1', 'bw', 0, 1, 10, 200],
+    ['bws2', 'bw', 0, 11, 100, 150],
+    ['bws3', 'bw', 0, 101, null, 100],
+    ['cd1', 'color', 1, 1, 10, 700],
+    ['cd2', 'color', 1, 11, 100, 600],
+    ['cd3', 'color', 1, 101, null, 350],
+    ['bwd1', 'bw', 1, 1, 10, 200],
+    ['bwd2', 'bw', 1, 11, 100, 100],
+    ['bwd3', 'bw', 1, 101, null, 80],
+  ];
+
+  for (const [suffix, color, duplex, minP, maxP, rate] of tiers) {
+    insertTier.run(`${id}_${suffix}`, id, color, duplex, minP, maxP, rate, now);
+  }
 }

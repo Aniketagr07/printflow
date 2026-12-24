@@ -147,7 +147,7 @@ describe('M3 End-to-End Workflow & Security', () => {
     };
     expect(quote.verifiedPageCount).toBe(10);
     expect(quote.physicalSheets).toBe(10);
-    expect(quote.totalAmountPaise).toBe(3500); // 20*200 - 10*50
+    expect(quote.totalAmountPaise).toBe(4000); // Official A4 B&W duplex 1–10: 20 sides * 200p = ₹40.00
 
     // Create order (idempotent)
     const ordRes1 = await app.request(
@@ -169,7 +169,7 @@ describe('M3 End-to-End Workflow & Security', () => {
       idempotentReplay: boolean;
     };
     expect(ord1.order.status).toBe('AWAITING_PAYMENT');
-    expect(ord1.order.totalAmountPaise).toBe(3500);
+    expect(ord1.order.totalAmountPaise).toBe(4000);
     expect(ord1.order.printDispatched).toBe(false);
 
     // Duplicate idempotency key returns same order
@@ -529,5 +529,87 @@ describe('M3 End-to-End Workflow & Security', () => {
       env,
     );
     expect(expOrder.status).toBe(410);
+  });
+
+  it('rejects A3 requests with UNSUPPORTED_PAPER_SIZE and preserves quote snapshots after pricing updates', async () => {
+    const { app, env } = makeEnv();
+    const doc = await uploadAndProcessPdf(app, env, 10);
+
+    // A3 must be rejected cleanly
+    const a3Res = await app.request(
+      '/api/v1/quotes',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          shopId: 'DEMO-SHOP',
+          documentId: doc.documentId,
+          copies: 1,
+          colorMode: 'color',
+          paperSize: 'A3',
+          duplex: false,
+        }),
+      },
+      env,
+    );
+    expect(a3Res.status).toBe(422);
+    expect(((await a3Res.json()) as { error: { code: string } }).error.code).toBe(
+      'UNSUPPORTED_PAPER_SIZE',
+    );
+
+    // Create official A4 quote (10-page colour simplex, 2 copies = ₹200 / 20000 paise)
+    const q1Res = await app.request(
+      '/api/v1/quotes',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          shopId: 'DEMO-SHOP',
+          documentId: doc.documentId,
+          copies: 2,
+          colorMode: 'color',
+          paperSize: 'A4',
+          duplex: false,
+        }),
+      },
+      env,
+    );
+    expect(q1Res.status).toBe(201);
+    const { quote: q1 } = (await q1Res.json()) as {
+      quote: { quoteId: string; totalAmountPaise: number; pricingVersionId: string };
+    };
+    expect(q1.totalAmountPaise).toBe(20000);
+
+    // Publish new pricing version raising A4 colour simplex 1-10 to ₹15 (1500 paise)
+    const newPriceRes = await app.request(
+      '/api/v1/shops/DEMO-SHOP/pricing',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Internal-Adapter-Key': PROCESSOR_SECRET,
+        },
+        body: JSON.stringify({
+          label: 'Updated Test Pricing v3',
+          currency: 'INR',
+          tiers: [
+            { paperSize: 'A4', colorMode: 'color', duplex: false, minPages: 1, maxPages: 10, ratePerPageSidePaise: 1500 },
+          ],
+          serviceFeePaise: 0,
+          minOrderPaise: 0,
+          isDemo: false,
+        }),
+      },
+      env,
+    );
+    expect(newPriceRes.status).toBe(201);
+
+    // Historical quote snapshot MUST remain unchanged (20000 paise)
+    const q1Reload = await app.request(`/api/v1/quotes/${q1.quoteId}`, {}, env);
+    const reloaded = (await q1Reload.json()) as {
+      quote: { totalAmountPaise: number; pricingVersionId: string };
+    };
+    expect(reloaded.quote.totalAmountPaise).toBe(20000);
+    expect(reloaded.quote.pricingVersionId).toBe(q1.pricingVersionId);
   });
 });

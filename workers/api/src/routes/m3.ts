@@ -3,6 +3,7 @@ import { z } from 'zod';
 import {
   M3Repository,
   type OrderRow,
+  type PricingTierRow,
   type PricingVersionRow,
   type QuoteRow,
 } from '../database/m3Repository';
@@ -12,7 +13,10 @@ import {
   MockPaymentProvider,
   type MockPaymentScenario,
 } from '../payments/provider';
-import { calculatePrintPrice } from '../pricing/calculator';
+import {
+  calculatePrintPrice,
+  UnsupportedPricingError,
+} from '../pricing/calculator';
 import {
   extractBearerToken,
   generateId,
@@ -47,17 +51,21 @@ const processDocumentSchema = z.object({
 const createPricingSchema = z.object({
   label: z.string().trim().min(1).max(120),
   currency: z.enum(['INR']).default('INR'),
-  a4BwPerPagePaise: z.number().int().min(0),
-  a4ColorPerPagePaise: z.number().int().min(0),
-  a3BwPerPagePaise: z.number().int().min(0),
-  a3ColorPerPagePaise: z.number().int().min(0),
-  duplexPolicy: z
-    .enum(['PER_IMPRESSION', 'PER_IMPRESSION_DISCOUNT', 'PER_SHEET'])
-    .default('PER_IMPRESSION_DISCOUNT'),
-  duplexDiscountPerSheetPaise: z.number().int().min(0).default(0),
+  tiers: z
+    .array(
+      z.object({
+        paperSize: z.enum(['A4', 'A3']),
+        colorMode: z.enum(['bw', 'color']),
+        duplex: z.boolean(),
+        minPages: z.number().int().min(1),
+        maxPages: z.number().int().min(1).nullable(),
+        ratePerPageSidePaise: z.number().int().min(0),
+      }),
+    )
+    .min(1),
   serviceFeePaise: z.number().int().min(0).default(0),
   minOrderPaise: z.number().int().min(0).default(0),
-  isDemo: z.boolean().default(true),
+  isDemo: z.boolean().default(false),
 });
 
 const createQuoteSchema = z.object({
@@ -119,24 +127,26 @@ async function verifyInternalAdapterKey(c: Context<AppEnv>): Promise<boolean> {
   return timingSafeEqualHex(expectedHash, presentedHash);
 }
 
-function serializePricing(row: PricingVersionRow) {
+function serializePricing(row: PricingVersionRow, tiers: PricingTierRow[]) {
   return {
     id: row.id,
     shopId: row.shop_id,
     versionNumber: row.version_number,
     label: row.label,
     currency: row.currency,
-    a4BwPerPagePaise: row.a4_bw_per_page_paise,
-    a4ColorPerPagePaise: row.a4_color_per_page_paise,
-    a3BwPerPagePaise: row.a3_bw_per_page_paise,
-    a3ColorPerPagePaise: row.a3_color_per_page_paise,
-    duplexPolicy: row.duplex_policy,
-    duplexDiscountPerSheetPaise: row.duplex_discount_per_sheet_paise,
     serviceFeePaise: row.service_fee_paise,
     minOrderPaise: row.min_order_paise,
     isActive: row.is_active === 1,
     isDemo: row.is_demo === 1,
     createdAt: row.created_at,
+    tiers: tiers.map((t) => ({
+      paperSize: t.paper_size,
+      colorMode: t.color_mode,
+      duplex: t.duplex === 1,
+      minPages: t.min_pages,
+      maxPages: t.max_pages,
+      ratePerPageSidePaise: t.rate_per_page_side_paise,
+    })),
   };
 }
 
@@ -389,10 +399,11 @@ m3Route.get('/shops/:shopId/pricing', async (c) => {
   if (!pricing) {
     return errorJson(c, 404, 'PRICING_NOT_CONFIGURED', 'No active pricing found for this shop.');
   }
+  const tiers = await m3Repo.getPricingTiers(pricing.id);
 
   return c.json({
     shop: { id: shop.id, code: shop.code, name: shop.name, currency: shop.currency },
-    pricing: serializePricing(pricing),
+    pricing: serializePricing(pricing, tiers),
     requestId: c.get('requestId'),
   });
 });
@@ -449,13 +460,16 @@ m3Route.post('/shops/:shopId/pricing', async (c) => {
     actorType: 'OPERATOR',
     eventType: 'pricing_version.created',
     resourceType: 'pricing_version',
-    resourceId: created.id,
+    resourceId: created.pricing.id,
     requestId: c.get('requestId'),
     outcome: 'SUCCESS',
-    metadata: { versionNumber: created.version_number, isDemo: created.is_demo === 1 },
+    metadata: { versionNumber: created.pricing.version_number, isDemo: created.pricing.is_demo === 1 },
   });
 
-  return c.json({ pricing: serializePricing(created), requestId: c.get('requestId') }, 201);
+  return c.json(
+    { pricing: serializePricing(created.pricing, created.tiers), requestId: c.get('requestId') },
+    201,
+  );
 });
 
 /**
@@ -525,30 +539,41 @@ m3Route.post('/quotes', async (c) => {
   if (!pricing) {
     return errorJson(c, 404, 'PRICING_NOT_CONFIGURED', 'No active pricing found for this shop.');
   }
+  const tierRows = await m3Repo.getPricingTiers(pricing.id);
 
-  const calc = calculatePrintPrice(
-    {
-      id: pricing.id,
-      versionNumber: pricing.version_number,
-      currency: pricing.currency,
-      a4BwPerPagePaise: pricing.a4_bw_per_page_paise,
-      a4ColorPerPagePaise: pricing.a4_color_per_page_paise,
-      a3BwPerPagePaise: pricing.a3_bw_per_page_paise,
-      a3ColorPerPagePaise: pricing.a3_color_per_page_paise,
-      duplexPolicy: pricing.duplex_policy,
-      duplexDiscountPerSheetPaise: pricing.duplex_discount_per_sheet_paise,
-      serviceFeePaise: pricing.service_fee_paise,
-      minOrderPaise: pricing.min_order_paise,
-    },
-    {
-      verifiedPageCount: proc.page_count,
-      copies: parsed.data.copies,
-      colorMode: parsed.data.colorMode,
-      paperSize: parsed.data.paperSize,
-      orientation: parsed.data.orientation,
-      duplex: parsed.data.duplex,
-    },
-  );
+  let calc;
+  try {
+    calc = calculatePrintPrice(
+      {
+        id: pricing.id,
+        versionNumber: pricing.version_number,
+        currency: pricing.currency,
+        tiers: tierRows.map((t) => ({
+          paperSize: t.paper_size,
+          colorMode: t.color_mode,
+          duplex: t.duplex === 1,
+          minPages: t.min_pages,
+          maxPages: t.max_pages,
+          ratePerPageSidePaise: t.rate_per_page_side_paise,
+        })),
+        serviceFeePaise: pricing.service_fee_paise,
+        minOrderPaise: pricing.min_order_paise,
+      },
+      {
+        verifiedPageCount: proc.page_count,
+        copies: parsed.data.copies,
+        colorMode: parsed.data.colorMode,
+        paperSize: parsed.data.paperSize,
+        orientation: parsed.data.orientation,
+        duplex: parsed.data.duplex,
+      },
+    );
+  } catch (err) {
+    if (err instanceof UnsupportedPricingError) {
+      return errorJson(c, 422, err.code, err.message);
+    }
+    throw err;
+  }
 
   const ttlSeconds = Math.max(
     60,
