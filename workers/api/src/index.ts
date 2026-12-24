@@ -41,6 +41,7 @@ export function createApp(): Hono<AppEnv> {
         return origin && allowed.includes(origin) ? origin : '';
       },
       allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+      credentials: true,
       allowHeaders: [
         'Content-Type',
         'Authorization',

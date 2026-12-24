@@ -93,15 +93,30 @@ export function createOrder(
 
 export function getOrder(
   orderId: string,
-  orderAccessToken: string,
+  orderAccessToken?: string | null,
   shopId?: string,
   signal?: AbortSignal,
 ): Promise<OrderResponse> {
   return requestJson<OrderResponse>(`/api/v1/orders/${encodeURIComponent(orderId)}`, {
     signal,
     headers: {
-      Authorization: `Bearer ${orderAccessToken}`,
+      ...(orderAccessToken ? { Authorization: `Bearer ${orderAccessToken}` } : {}),
       ...(shopId ? { 'X-Shop-Id': shopId } : {}),
     },
   });
+}
+
+export function logoutOrderSession(
+  orderId: string,
+  orderAccessToken?: string | null,
+): Promise<{ revoked: boolean; orderId: string; requestId: string }> {
+  return requestJson<{ revoked: boolean; orderId: string; requestId: string }>(
+    `/api/v1/orders/${encodeURIComponent(orderId)}/session/logout`,
+    {
+      method: 'POST',
+      headers: {
+        ...(orderAccessToken ? { Authorization: `Bearer ${orderAccessToken}` } : {}),
+      },
+    },
+  );
 }

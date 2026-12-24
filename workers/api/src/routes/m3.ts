@@ -26,6 +26,14 @@ import {
   sha256HexText,
   timingSafeEqualHex,
 } from '../security/crypto';
+import {
+  ORDER_ACCESS_COOKIE_NAME,
+  buildClearOrderAccessCookieHeader,
+  buildSetOrderAccessCookieHeader,
+  extractCookieValue,
+  isAllowedOrigin,
+  shouldUseSecureCookie,
+} from '../security/orderCookie';
 import type { ApiErrorResponse, AppEnv } from '../types';
 
 const DEFAULT_QUOTE_TTL_SECONDS = 600;
@@ -57,10 +65,31 @@ async function verifyOrderAccessToken(
   m6Repo: M6Repository,
   order: OrderRow,
 ): Promise<Response | null> {
-  const token = extractBearerToken(c.req.header('authorization'));
+  const bearerToken = extractBearerToken(c.req.header('authorization'));
+  const cookieToken = bearerToken
+    ? null
+    : extractCookieValue(c.req.header('cookie'), ORDER_ACCESS_COOKIE_NAME);
+  const token = bearerToken ?? cookieToken;
+  const viaCookie = !bearerToken && Boolean(cookieToken);
+
   if (!token) {
-    return errorJson(c, 401, 'UNAUTHORIZED', 'Bearer order access token is required.');
+    return errorJson(c, 401, 'UNAUTHORIZED', 'Order access credential is required.');
   }
+
+  // CSRF protection: mutating cookie-authenticated requests MUST carry an allowed Origin.
+  const method = c.req.method.toUpperCase();
+  if (viaCookie && method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+    const origin = c.req.header('origin');
+    if (!isAllowedOrigin(origin, c.env.CORS_ALLOWED_ORIGINS)) {
+      return errorJson(
+        c,
+        403,
+        'CSRF_REJECTED',
+        'Cross-origin or missing Origin header rejected for cookie-authenticated request.',
+      );
+    }
+  }
+
   const stored = await m6Repo.getStudentOrderToken(order.id);
   if (!stored) {
     return errorJson(c, 403, 'FORBIDDEN', 'No valid access token exists for this order.');
@@ -833,6 +862,13 @@ m3Route.post('/orders', async (c) => {
     },
   });
 
+  const maxAgeSeconds = DEFAULT_ORDER_TOKEN_TTL_HOURS * 3600;
+  const secureCookie = shouldUseSecureCookie(c.env.ENVIRONMENT, c.req.url);
+  c.header(
+    'Set-Cookie',
+    buildSetOrderAccessCookieHeader(created.order.id, rawOrderToken, maxAgeSeconds, secureCookie),
+  );
+
   return c.json(
     {
       order: serializeOrder(created.order),
@@ -843,6 +879,48 @@ m3Route.post('/orders', async (c) => {
     },
     201,
   );
+});
+
+/**
+ * POST /api/v1/orders/:id/session/logout
+ * Explicitly revokes the student order access token and clears the scoped HttpOnly cookie.
+ */
+m3Route.post('/orders/:id/session/logout', async (c) => {
+  if (!c.env.DB) {
+    return errorJson(c, 503, 'BINDINGS_UNAVAILABLE', 'Local D1 binding is not configured.');
+  }
+
+  const m3Repo = new M3Repository(c.env.DB);
+  const m6Repo = new M6Repository(c.env.DB);
+  const baseRepo = new PrintFlowRepository(c.env.DB);
+  const order = await m3Repo.getOrderById(c.req.param('id'));
+  if (!order) {
+    return errorJson(c, 404, 'ORDER_NOT_FOUND', 'Order not found.');
+  }
+
+  const tokenErr = await verifyOrderAccessToken(c, m6Repo, order);
+  if (tokenErr) return tokenErr;
+
+  const nowIso = new Date().toISOString();
+  await m6Repo.revokeStudentOrderToken(order.id, nowIso);
+  const secureCookie = shouldUseSecureCookie(c.env.ENVIRONMENT, c.req.url);
+  c.header('Set-Cookie', buildClearOrderAccessCookieHeader(order.id, secureCookie));
+
+  await baseRepo.appendAuditLog({
+    shopId: order.shop_id,
+    actorType: 'STUDENT',
+    eventType: 'order.session_revoked',
+    resourceType: 'order',
+    resourceId: order.id,
+    requestId: c.get('requestId'),
+    outcome: 'SUCCESS',
+  });
+
+  return c.json({
+    revoked: true,
+    orderId: order.id,
+    requestId: c.get('requestId'),
+  });
 });
 
 /**

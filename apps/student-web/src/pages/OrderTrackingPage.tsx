@@ -16,6 +16,7 @@ import {
   deliverMockWebhook,
   getOrder,
   initiateMockPayment,
+  logoutOrderSession,
   type MockPaymentScenario,
 } from '../api';
 import { Button, Card, StatusBadge, StepIndicator } from '../components/ui';
@@ -31,8 +32,8 @@ export function OrderTrackingPage() {
 
   const orderQuery = useQuery({
     queryKey: ['order', orderId],
-    enabled: Boolean(orderId && orderAccessToken),
-    queryFn: ({ signal }) => getOrder(orderId, orderAccessToken!, shop?.code, signal),
+    enabled: Boolean(orderId),
+    queryFn: ({ signal }) => getOrder(orderId, orderAccessToken, shop?.code, signal),
     refetchInterval: (query) => {
       const ord = query.state.data?.order;
       if (!ord) return 4000;
@@ -42,12 +43,15 @@ export function OrderTrackingPage() {
         : ord.status !== 'PAID';
       return orderDone && printDone ? false : 3000;
     },
-    retry: 1,
+    retry: (failureCount, err) => {
+      if (err instanceof ApiError && [401, 403, 404, 410].includes(err.status)) return false;
+      return failureCount < 1;
+    },
   });
 
   const simulateMutation = useMutation({
     mutationFn: async (scenario: MockPaymentScenario) => {
-      const init = await initiateMockPayment(orderId, scenario, orderAccessToken!);
+      const init = await initiateMockPayment(orderId, scenario, orderAccessToken);
       const webhookRes = await deliverMockWebhook(init.localWebhookEnvelope);
       return { scenario, webhookRes };
     },
@@ -68,21 +72,14 @@ export function OrderTrackingPage() {
     },
   });
 
-  if (!orderAccessToken) {
-    return (
-      <Card className="flex flex-col items-center gap-3 p-6 text-center">
-        <ShieldCheck className="h-8 w-8 text-amber-600" aria-hidden="true" />
-        <h1 className="text-lg font-semibold text-slate-900">Authorization required</h1>
-        <p className="text-sm text-slate-600">
-          For your privacy, orders cannot be viewed using an order ID alone. Order access
-          tokens are held only in memory for this session.
-        </p>
-        <Link to="/">
-          <Button>Start a new print order</Button>
-        </Link>
-      </Card>
-    );
-  }
+  const logoutMutation = useMutation({
+    mutationFn: () => logoutOrderSession(orderId, orderAccessToken),
+    onSuccess: () => {
+      resetWorkflow();
+      queryClient.removeQueries({ queryKey: ['order', orderId] });
+      setSimMessage('Order session signed out and access credential revoked.');
+    },
+  });
 
   if (orderQuery.isLoading) {
     return (
@@ -94,14 +91,26 @@ export function OrderTrackingPage() {
   }
 
   if (orderQuery.isError || !orderQuery.data) {
+    const apiErr = orderQuery.error instanceof ApiError ? orderQuery.error : null;
+    const isAuthError = apiErr && (apiErr.status === 401 || apiErr.status === 403 || apiErr.status === 410);
     return (
       <Card className="flex flex-col items-center gap-3 p-6 text-center">
-        <AlertCircle className="h-8 w-8 text-red-500" aria-hidden="true" />
-        <h1 className="text-lg font-semibold text-slate-900">Order not found</h1>
+        {isAuthError ? (
+          <ShieldCheck className="h-8 w-8 text-amber-600" aria-hidden="true" />
+        ) : (
+          <AlertCircle className="h-8 w-8 text-red-500" aria-hidden="true" />
+        )}
+        <h1 className="text-lg font-semibold text-slate-900">
+          {apiErr?.status === 410
+            ? 'Order access expired'
+            : isAuthError
+              ? 'Authorization required'
+              : 'Order not found'}
+        </h1>
         <p className="text-sm text-slate-600">
-          {orderQuery.error instanceof ApiError
-            ? orderQuery.error.message
-            : 'Unable to retrieve this order.'}
+          {apiErr
+            ? apiErr.message
+            : 'Unable to retrieve this order. Orders cannot be viewed using an order ID alone.'}
         </p>
         <Link to="/">
           <Button>Start a new print order</Button>
@@ -247,6 +256,15 @@ export function OrderTrackingPage() {
         >
           <RefreshCw className="h-4 w-4" aria-hidden="true" />
           Refresh status
+        </Button>
+        <Button
+          variant="secondary"
+          className="min-h-[44px] flex-1"
+          disabled={logoutMutation.isPending}
+          onClick={() => logoutMutation.mutate()}
+        >
+          <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+          Sign out of order
         </Button>
         <Link to="/" className="flex-1" onClick={resetWorkflow}>
           <Button variant="ghost" className="min-h-[44px] w-full">

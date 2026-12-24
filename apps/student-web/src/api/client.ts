@@ -36,6 +36,7 @@ export async function requestJson<T>(
   try {
     const response = await fetch(`${getApiBaseUrl()}${path}`, {
       ...init,
+      credentials: 'include',
       signal: controller.signal,
       headers: {
         Accept: 'application/json',
