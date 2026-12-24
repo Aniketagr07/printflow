@@ -63,10 +63,10 @@ class JsonFormatter(logging.Formatter):
 
 
 def configure_logging(level: str = "INFO") -> logging.Logger:
-    """Configure root logging with structured JSON output to stdout."""
+    """Configure root logging with structured JSON output to stderr."""
     numeric_level = getattr(logging, level.upper(), logging.INFO)
 
-    handler = logging.StreamHandler(stream=sys.stdout)
+    handler = logging.StreamHandler(stream=sys.stderr)
     handler.setFormatter(JsonFormatter())
 
     root_logger = logging.getLogger()

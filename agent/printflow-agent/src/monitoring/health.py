@@ -12,7 +12,7 @@ from src.config import AgentSettings
 
 @dataclass(frozen=True, slots=True)
 class HealthReport:
-    """Snapshot of agent metadata and M0 component interface readiness."""
+    """Snapshot of agent metadata and component readiness."""
 
     status: str
     agent_version: str
@@ -29,13 +29,16 @@ class HealthReport:
 
 
 def build_health_report(settings: AgentSettings) -> HealthReport:
-    """Construct the M0 health and interface readiness report."""
+    """Construct the health and component readiness report."""
     components = {
         "cloud_client": "interface_ready",
         "document_converter": "interface_ready",
-        "printer_backend": "interface_ready_no_real_printing",
+        "pdf_validator": "m1_ready",
+        "printer_discovery": "m1_ready_pywin32",
+        "printer_selector": "m1_ready",
+        "printer_backend": "m1_spooler_adapter_ready",
         "locker_controller": "interface_ready_no_hardware_io",
-        "job_ledger": "schema_stub_ready",
+        "job_ledger": "m1_sqlite_ledger_ready",
         "security_crypto": "interface_ready",
         "windows_service": "placeholder_not_installed",
     }

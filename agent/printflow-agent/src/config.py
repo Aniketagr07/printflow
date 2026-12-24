@@ -56,6 +56,25 @@ class AgentSettings(BaseSettings):
         le=3600,
         description="Polling interval in seconds for cloud job checks.",
     )
+    max_pdf_size_bytes: int = Field(
+        default=50 * 1024 * 1024,
+        gt=0,
+        description="Maximum allowed PDF file size in bytes (default: 50 MiB).",
+    )
+    max_pdf_pages: int = Field(
+        default=500,
+        gt=0,
+        description="Maximum allowed page count for a single PDF document.",
+    )
+    stale_job_timeout_seconds: int = Field(
+        default=300,
+        gt=0,
+        description="Seconds after which an in-flight SUBMITTING job is marked UNKNOWN.",
+    )
+    default_printer_name: str | None = Field(
+        default=None,
+        description="Optional explicit default printer override for this station.",
+    )
 
     @field_validator("api_base_url")
     @classmethod
