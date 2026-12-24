@@ -116,6 +116,24 @@ All code changes stayed strictly within `agent/printflow-agent/` and `docs/`. No
 
 **M2 — Database, Private R2 Upload & Preflight API** (or complete manual physical printer test from `docs/PRINTING_ENGINE.md` Section 6 before connecting the agent to cloud polling).
 
+## 13. Zero-Cost Policy Cost Audit (₹0 Budget)
+
+Per `docs/ZERO_COST_POLICY.md`, all M1 services and tools were audited:
+
+| Service / Tool | Local or Remote | Account Required | Payment Details Required | Can Incur Charges | Free-Tier Limits / Notes |
+|---|---|---|---|---|---|
+| Python 3.11 + `pywin32`, `pypdf`, `pydantic`, `pydantic-settings`, `pytest` | Local | No | No | No | Open-source local runtime & packages |
+| SQLite (`sqlite3` stdlib) | Local | No | No | No | Embedded local file (`data/printflow_ledger.db`) |
+| Windows Print Spooler (`Microsoft Print to PDF` / `OneNote`) | Local | No | No | No | Built-in OS virtual printers (read-only tested) |
+| Node.js, npm, Vite, Vitest, Wrangler (`--dry-run` / local) | Local | No | No | No | Local regression checks only; zero remote deploys |
+| Ollama (`qwen2.5-coder:7b`) | Local | No | No | No | Local GPU/CPU inference; zero paid AI APIs |
+| Cloudflare remote D1 / R2 / Queues / Workers | **Not used** | N/A | N/A | No | Kept strictly unbound/remote-disabled |
+| Razorpay / Payment gateway | **Not used** | N/A | N/A | No | No real credentials or transactions |
+
+**Total M1 development cost:** `₹0`.
+
+---
+
 ## Final Status
 
 **M1 CONDITIONAL PASS** — All 42 automated tests, live Windows read-only printer discovery, and root Node.js regression checks passed. Physical paper output verification on a real printer remains a manual step before pilot printing.

@@ -5,16 +5,25 @@ export const v1Route = new Hono<AppEnv>();
 
 /**
  * GET /api/v1
- * Returns API version metadata and planned M1+ route groups.
- * No business workflows are executed in M0.
+ * Returns API version metadata, implemented M2 routes, and planned M3+ route groups.
  */
 v1Route.get('/', (c) => {
   return c.json({
     apiVersion: c.env.API_VERSION ?? 'v1',
-    status: 'foundation',
-    milestone: 'M0',
+    status: 'active',
+    milestone: 'M2',
     service: c.env.APP_NAME ?? 'PrintFlow API',
     timestamp: new Date().toISOString(),
+    implementedRoutes: [
+      'GET /health',
+      'GET /api/v1',
+      'POST /api/v1/upload-sessions',
+      'PUT /api/v1/upload-sessions/:id/upload',
+      'POST /api/v1/upload-sessions/:id/complete',
+      'GET /api/v1/upload-sessions/:id',
+      'POST /api/v1/upload-sessions/:id/preflight',
+      'DELETE /api/v1/upload-sessions/:id',
+    ],
     plannedRouteGroups: {
       student: [
         'GET /api/v1/shops/:shopId',

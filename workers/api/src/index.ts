@@ -3,6 +3,7 @@ import { cors } from 'hono/cors';
 import { errorHandler } from './middleware/errorHandler';
 import { requestLogger } from './middleware/requestLogger';
 import { healthRoute } from './routes/health';
+import { uploadSessionsRoute } from './routes/uploadSessions';
 import { v1Route } from './routes/v1';
 import type { ApiErrorResponse, AppEnv, Bindings } from './types';
 
@@ -29,7 +30,7 @@ export function createApp(): Hono<AppEnv> {
 
   app.use('*', requestLogger);
 
-  // CORS placeholder configured via CORS_ALLOWED_ORIGINS env var (M1+ tightens per route).
+  // Strict origin-allowlisted CORS (no wildcard origins).
   app.use(
     '*',
     cors({
@@ -38,14 +39,15 @@ export function createApp(): Hono<AppEnv> {
         return origin && allowed.includes(origin) ? origin : '';
       },
       allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-      allowHeaders: ['Content-Type', 'Authorization', 'X-Request-Id'],
-      exposeHeaders: ['X-Request-Id'],
+      allowHeaders: ['Content-Type', 'Authorization', 'X-Request-Id', 'X-Shop-Id'],
+      exposeHeaders: ['X-Request-Id', 'X-RateLimit-Limit', 'X-RateLimit-Remaining', 'Retry-After'],
       maxAge: 600,
     }),
   );
 
   app.route('/health', healthRoute);
   app.route('/api/v1', v1Route);
+  app.route('/api/v1/upload-sessions', uploadSessionsRoute);
 
   app.notFound((c) => {
     const body: ApiErrorResponse = {

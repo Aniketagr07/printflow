@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { app } from '../src/index';
 import type { Bindings } from '../src/types';
+import { createTestD1 } from './helpers/localBindings';
 
 const testEnv: Bindings = {
   ENVIRONMENT: 'test',
@@ -9,7 +10,7 @@ const testEnv: Bindings = {
   CORS_ALLOWED_ORIGINS: 'http://localhost:5173',
 };
 
-describe('PrintFlow API M0 foundation routes', () => {
+describe('PrintFlow API health & version routes', () => {
   it('GET /health returns structured service status and binding states', async () => {
     const res = await app.request('/health', { method: 'GET' }, testEnv);
     expect(res.status).toBe(200);
@@ -23,6 +24,7 @@ describe('PrintFlow API M0 foundation routes', () => {
       timestamp: string;
       bindings: {
         database: string;
+        databaseHealth: string;
         storage: string;
         queue: string;
       };
@@ -35,9 +37,24 @@ describe('PrintFlow API M0 foundation routes', () => {
     expect(Number.isNaN(Date.parse(body.timestamp))).toBe(false);
     expect(body.bindings).toEqual({
       database: 'unbound',
+      databaseHealth: 'unbound',
       storage: 'unbound',
       queue: 'unbound',
     });
+  });
+
+  it('GET /health verifies bound D1 connectivity', async () => {
+    const { db } = createTestD1();
+    const res = await app.request('/health', { method: 'GET' }, { ...testEnv, DB: db });
+    expect(res.status).toBe(200);
+
+    const body = (await res.json()) as {
+      status: string;
+      bindings: { database: string; databaseHealth: string };
+    };
+    expect(body.status).toBe('ok');
+    expect(body.bindings.database).toBe('bound');
+    expect(body.bindings.databaseHealth).toBe('ok');
   });
 
   it('GET /health falls back cleanly when environment bindings are omitted', async () => {
@@ -57,7 +74,7 @@ describe('PrintFlow API M0 foundation routes', () => {
     expect(body.environment).toBe('development');
   });
 
-  it('GET /api/v1 returns API version and planned route groups', async () => {
+  it('GET /api/v1 returns API version, implemented M2 routes, and planned route groups', async () => {
     const res = await app.request('/api/v1', { method: 'GET' }, testEnv);
     expect(res.status).toBe(200);
 
@@ -65,12 +82,14 @@ describe('PrintFlow API M0 foundation routes', () => {
       apiVersion: string;
       status: string;
       milestone: string;
+      implementedRoutes: string[];
       plannedRouteGroups: Record<string, string[]>;
     };
 
     expect(body.apiVersion).toBe('v1');
-    expect(body.status).toBe('foundation');
-    expect(body.milestone).toBe('M0');
+    expect(body.status).toBe('active');
+    expect(body.milestone).toBe('M2');
+    expect(body.implementedRoutes).toContain('POST /api/v1/upload-sessions');
     expect(Object.keys(body.plannedRouteGroups)).toEqual([
       'student',
       'payments',
