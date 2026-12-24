@@ -34,12 +34,16 @@ export interface Bindings {
 
   /** Quote validity TTL in seconds (default: 600 / 10 min). */
   QUOTE_TTL_SECONDS?: string;
-  /** Payment provider identifier (always "mock" in M3). */
+  /** Payment provider identifier (always "mock" in M3/M4). */
   PAYMENT_PROVIDER?: string;
-  /** Shared secret protecting internal/local document processing & pricing admin endpoints. */
+  /** Shared secret protecting internal/local admin & processor endpoints. */
   INTERNAL_PROCESSOR_SECRET?: string;
   /** HMAC-SHA256 signing secret for the simulated mock payment webhook. */
   MOCK_PAYMENT_WEBHOOK_SECRET?: string;
+  /** AES-GCM-256 master key encrypting station HMAC secrets at rest in D1. */
+  STATION_KEY_ENCRYPTION_SECRET?: string;
+  /** Agent job lease duration in seconds (default: 120). */
+  LEASE_TTL_SECONDS?: string;
 }
 
 /** Per-request context variables set by middleware. */

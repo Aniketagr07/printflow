@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { errorHandler } from './middleware/errorHandler';
 import { requestLogger } from './middleware/requestLogger';
+import { agentRoute } from './routes/agent';
 import { healthRoute } from './routes/health';
 import { m3Route } from './routes/m3';
 import { uploadSessionsRoute } from './routes/uploadSessions';
@@ -47,6 +48,14 @@ export function createApp(): Hono<AppEnv> {
         'X-Shop-Id',
         'X-Internal-Adapter-Key',
         'X-Mock-Payment-Signature',
+        'X-Station-Id',
+        'X-Credential-Id',
+        'X-Request-Timestamp',
+        'X-Request-Nonce',
+        'X-Body-SHA256',
+        'X-Station-Signature',
+        'X-Lease-Token',
+        'X-Download-Token',
       ],
       exposeHeaders: ['X-Request-Id', 'X-RateLimit-Limit', 'X-RateLimit-Remaining', 'Retry-After'],
       maxAge: 600,
@@ -57,6 +66,7 @@ export function createApp(): Hono<AppEnv> {
   app.route('/api/v1', v1Route);
   app.route('/api/v1/upload-sessions', uploadSessionsRoute);
   app.route('/api/v1', m3Route);
+  app.route('/api/v1', agentRoute);
 
   app.notFound((c) => {
     const body: ApiErrorResponse = {

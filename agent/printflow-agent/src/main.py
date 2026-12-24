@@ -10,6 +10,8 @@ import json
 import sys
 from collections.abc import Sequence
 
+from src.cloud.agent_client import AuthenticatedAgentClient
+from src.cloud.orchestrator import AgentJobOrchestrator
 from src.config import AgentSettings, load_settings
 from src.conversion.pdf_validator import PdfValidator
 from src.logging_config import configure_logging
@@ -18,6 +20,11 @@ from src.printing.engine import LocalPrintingEngine
 from src.printing.models import PrintSettings
 from src.printing.win32_discovery import PrinterDiscoveryService
 from src.queue.ledger import JobNotFoundError, JobState, LedgerError, SQLiteJobLedger
+from src.security.secret_store import (
+    SecretStoreError,
+    StationCredentials,
+    WindowsCredentialSecretStore,
+)
 
 
 def _print_json(payload: object) -> None:
@@ -97,6 +104,28 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Validate PDF and printer selection without touching the spooler.",
     )
+
+    # agent (M4 authenticated bridge)
+    agent_parser = sub.add_parser("agent", help="M4 authenticated cloud-to-agent commands.")
+    agent_sub = agent_parser.add_subparsers(dest="action", required=True)
+    agent_enroll = agent_sub.add_parser("enroll", help="Save station credentials in OS secret store.")
+    agent_enroll.add_argument("--station-id", required=True)
+    agent_enroll.add_argument("--shop-id", required=True)
+    agent_enroll.add_argument("--credential-id", required=True)
+    agent_enroll.add_argument("--secret", required=True, help="One-time station HMAC secret.")
+    agent_sub.add_parser("status", help="Show enrollment and agent health status.")
+    agent_sub.add_parser("poll", help="Run a single authenticated poll and process cycle.")
+    agent_run = agent_sub.add_parser("run", help="Continuously poll until interrupted (Ctrl+C).")
+    agent_run.add_argument("--max-cycles", type=int, default=None)
+    agent_jobs = agent_sub.add_parser("jobs", help="Inspect local ledger jobs.")
+    agent_jobs_sub = agent_jobs.add_subparsers(dest="jobs_action", required=True)
+    agent_jobs_sub.add_parser("list", help="List local print jobs.")
+    aj_status = agent_jobs_sub.add_parser("status", help="Inspect a local print job.")
+    aj_status.add_argument("job_id")
+    aj_reconcile = agent_jobs_sub.add_parser("reconcile", help="Reconcile an UNKNOWN local job.")
+    aj_reconcile.add_argument("job_id")
+    aj_reconcile.add_argument("--state", required=True, choices=["COMPLETED", "FAILED", "CANCELLED"])
+    aj_reconcile.add_argument("--note", default=None)
 
     return parser
 
@@ -230,6 +259,126 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         _print_json(outcome.to_dict())
         return 0 if outcome.ok else 1
+
+    if args.command == "agent":
+        secret_store = WindowsCredentialSecretStore()
+        if args.action == "enroll":
+            try:
+                secret_store.save_credentials(
+                    StationCredentials(
+                        station_id=args.station_id,
+                        shop_id=args.shop_id,
+                        credential_id=args.credential_id,
+                        secret=args.secret,
+                    )
+                )
+            except SecretStoreError as exc:
+                _print_json({"error": "SECRET_STORE_ERROR", "message": str(exc)})
+                return 1
+            _print_json(
+                {
+                    "enrolled": True,
+                    "station_id": args.station_id,
+                    "shop_id": args.shop_id,
+                    "credential_id": args.credential_id,
+                    "storage": "windows_credential_manager",
+                }
+            )
+            return 0
+
+        if args.action == "status":
+            try:
+                creds = secret_store.load_credentials(settings.station_id)
+            except SecretStoreError as exc:
+                _print_json({"error": "SECRET_STORE_ERROR", "message": str(exc)})
+                return 1
+            _print_json(
+                {
+                    "enrolled": creds is not None,
+                    "station_id": settings.station_id,
+                    "shop_id": creds.shop_id if creds else None,
+                    "credential_id": creds.credential_id if creds else None,
+                    "api_base_url": settings.api_base_url,
+                }
+            )
+            return 0
+
+        if args.action in {"poll", "run"}:
+            try:
+                creds = secret_store.load_credentials(settings.station_id)
+            except SecretStoreError as exc:
+                _print_json({"error": "SECRET_STORE_ERROR", "message": str(exc)})
+                return 1
+            if creds is None:
+                _print_json(
+                    {
+                        "error": "NOT_ENROLLED",
+                        "message": f"No credentials found in OS secret store for station '{settings.station_id}'.",
+                    }
+                )
+                return 1
+
+            ledger = _create_ledger(settings)
+            engine = LocalPrintingEngine(
+                ledger=ledger,
+                default_printer_name=settings.default_printer_name,
+            )
+            client = AuthenticatedAgentClient(
+                api_base_url=settings.api_base_url,
+                credentials=creds,
+            )
+            orchestrator = AgentJobOrchestrator(
+                client=client,
+                engine=engine,
+                max_download_bytes=settings.max_pdf_size_bytes,
+            )
+            if args.action == "poll":
+                res = orchestrator.run_once()
+                _print_json(
+                    {
+                        "polled": res.polled,
+                        "job_id": res.job_id,
+                        "final_status": res.final_status,
+                        "error": res.error,
+                    }
+                )
+                return 0 if res.error is None else 1
+
+            try:
+                cycles = orchestrator.run_loop(
+                    poll_interval_seconds=settings.poll_interval_seconds,
+                    max_cycles=args.max_cycles,
+                )
+                _print_json({"cycles": cycles, "stopped": "clean"})
+                return 0
+            except KeyboardInterrupt:
+                _print_json({"stopped": "interrupted"})
+                return 0
+
+        if args.action == "jobs":
+            ledger = _create_ledger(settings)
+            if args.jobs_action == "list":
+                _print_json([j.to_dict() for j in ledger.list_jobs()])
+                return 0
+            if args.jobs_action == "status":
+                job = ledger.get_job(args.job_id)
+                if job is None:
+                    _print_json({"error": "JOB_NOT_FOUND", "job_id": args.job_id})
+                    return 1
+                _print_json(job.to_dict())
+                return 0
+            if args.jobs_action == "reconcile":
+                try:
+                    updated = ledger.reconcile_job(
+                        args.job_id,
+                        resolution_state=JobState(args.state),
+                        note=args.note,
+                    )
+                except (JobNotFoundError, LedgerError) as exc:
+                    _print_json({"error": type(exc).__name__, "message": str(exc)})
+                    return 1
+                _print_json(updated.to_dict())
+                return 0
 
     parser.print_help()
     return 2

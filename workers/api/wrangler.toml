@@ -21,6 +21,8 @@ PAYMENT_PROVIDER = "mock"
 # Local-only placeholder values. Use .dev.vars (gitignored) for overrides.
 INTERNAL_PROCESSOR_SECRET = "local-dev-only-processor-secret-change-me"
 MOCK_PAYMENT_WEBHOOK_SECRET = "local-dev-only-mock-webhook-secret-change-me"
+STATION_KEY_ENCRYPTION_SECRET = "local-dev-only-station-master-key-change-me"
+LEASE_TTL_SECONDS = "120"
 
 [[d1_databases]]
 binding = "DB"
