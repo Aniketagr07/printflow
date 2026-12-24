@@ -27,7 +27,6 @@ import { formatBytes, formatPaiseToInr, safeDisplayFilename } from '../lib/forma
 import { apiClient } from '../services/apiClient';
 
 const SHOP_CODE_PATTERN = /^[A-Za-z0-9_-]{2,64}$/;
-const MAX_LOCAL_PDF_BYTES = 25 * 1024 * 1024;
 
 function resolveShopParam(raw: string | null): { code: string; isFallback: boolean } {
   const clean = raw?.trim() ?? '';
@@ -108,6 +107,8 @@ export function LandingPage() {
   });
 
   const shopData = shopQuery.data;
+  const maxPdfBytes =
+    healthQuery.data?.limits?.maxUploadSizeBytes ?? env.VITE_MAX_UPLOAD_SIZE_BYTES;
   const isBusy =
     uploadStage === 'creating' ||
     uploadStage === 'uploading' ||
@@ -129,10 +130,10 @@ export function LandingPage() {
       setUploadError('Selected PDF file is empty (0 bytes).');
       return;
     }
-    if (file.size > MAX_LOCAL_PDF_BYTES) {
+    if (file.size > maxPdfBytes) {
       setSelectedFile(null);
       setUploadError(
-        `File exceeds maximum size of ${formatBytes(MAX_LOCAL_PDF_BYTES)}.`,
+        `File exceeds maximum size of ${formatBytes(maxPdfBytes)}.`,
       );
       return;
     }
@@ -346,7 +347,7 @@ export function LandingPage() {
             <p className="text-xs text-slate-500">
               {selectedFile
                 ? `${formatBytes(selectedFile.size)} · Ready to upload`
-                : 'PDF only · Max 25 MB · Stored privately'}
+                : `PDF only · Max ${formatBytes(maxPdfBytes)} · Stored privately`}
             </p>
           </div>
 

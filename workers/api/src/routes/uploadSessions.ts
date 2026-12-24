@@ -21,10 +21,17 @@ import {
   type AllowedUploadMimeType,
   verifyFileSignature,
 } from '../security/fileSignatures';
-import { PrivateR2Storage } from '../storage/r2';
+import {
+  type DocumentStorageAdapter,
+  StorageError,
+} from '../storage/adapter';
+import { getKvStagingTtlSeconds, resolveDocumentStorage } from '../storage/factory';
+import { StorageQuotaRepository } from '../storage/quota';
 import type { ApiErrorResponse, AppEnv } from '../types';
 
-const DEFAULT_MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+const DEFAULT_MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
+const DEFAULT_KV_MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
+const DEFAULT_DAILY_KV_WRITE_LIMIT = 800;
 const DEFAULT_SESSION_TTL_SECONDS = 900;
 const DEFAULT_RETENTION_HOURS = 24;
 
@@ -42,7 +49,7 @@ const createSessionSchema = z.object({
 
 function errorJson(
   c: Context<AppEnv>,
-  status: 400 | 401 | 403 | 404 | 409 | 410 | 413 | 415 | 500 | 503,
+  status: 400 | 401 | 403 | 404 | 409 | 410 | 413 | 415 | 422 | 429 | 500 | 503,
   code: string,
   message: string,
 ) {
@@ -59,7 +66,13 @@ function errorJson(
 
 function getMaxUploadBytes(c: Context<AppEnv>): number {
   const parsed = Number.parseInt(c.env.MAX_UPLOAD_SIZE_BYTES ?? '', 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_UPLOAD_BYTES;
+  if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  return c.env.DOCUMENTS_KV ? DEFAULT_KV_MAX_UPLOAD_BYTES : DEFAULT_MAX_UPLOAD_BYTES;
+}
+
+function getDailyKvWriteLimit(c: Context<AppEnv>): number {
+  const parsed = Number.parseInt(c.env.DAILY_KV_WRITE_LIMIT ?? '', 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_DAILY_KV_WRITE_LIMIT;
 }
 
 function getSessionTtlSeconds(c: Context<AppEnv>): number {
@@ -74,13 +87,36 @@ function getRetentionHours(c: Context<AppEnv>): number {
 
 function requireBindings(c: Context<AppEnv>): {
   repo: PrintFlowRepository;
-  storage: PrivateR2Storage;
-} | null {
-  if (!c.env.DB || !c.env.DOCUMENTS_BUCKET) return null;
-  return {
-    repo: new PrintFlowRepository(c.env.DB),
-    storage: new PrivateR2Storage(c.env.DOCUMENTS_BUCKET),
-  };
+  storage: DocumentStorageAdapter;
+  quotaRepo: StorageQuotaRepository;
+} | { errorResponse: Response } {
+  if (!c.env.DB) {
+    return {
+      errorResponse: errorJson(c, 503, 'BINDINGS_UNAVAILABLE', 'Local D1 database binding is not configured.'),
+    };
+  }
+  try {
+    const storage = resolveDocumentStorage(c.env);
+    if (!storage) {
+      return {
+        errorResponse: errorJson(c, 503, 'BINDINGS_UNAVAILABLE', 'Document storage binding (KV or R2) is not configured.'),
+      };
+    }
+    return {
+      repo: new PrintFlowRepository(c.env.DB),
+      storage,
+      quotaRepo: new StorageQuotaRepository(c.env.DB),
+    };
+  } catch (err) {
+    if (err instanceof StorageError) {
+      return {
+        errorResponse: errorJson(c, 503, err.code, err.message),
+      };
+    }
+    return {
+      errorResponse: errorJson(c, 503, 'STORAGE_UNAVAILABLE', 'Document storage initialization failed.'),
+    };
+  }
 }
 
 function serializeSession(session: UploadSessionRow) {
@@ -193,14 +229,7 @@ uploadSessionsRoute.use('*', createRateLimiter('upload_sessions'));
  */
 uploadSessionsRoute.post('/', async (c) => {
   const deps = requireBindings(c);
-  if (!deps) {
-    return errorJson(
-      c,
-      503,
-      'BINDINGS_UNAVAILABLE',
-      'Local D1 or R2 bindings are not configured.',
-    );
-  }
+  if ('errorResponse' in deps) return deps.errorResponse;
 
   let rawBody: unknown;
   try {
@@ -300,9 +329,7 @@ uploadSessionsRoute.post('/', async (c) => {
  */
 uploadSessionsRoute.put('/:id/upload', async (c) => {
   const deps = requireBindings(c);
-  if (!deps) {
-    return errorJson(c, 503, 'BINDINGS_UNAVAILABLE', 'Local D1 or R2 bindings are not configured.');
-  }
+  if ('errorResponse' in deps) return deps.errorResponse;
 
   const sessionId = c.req.param('id');
   const auth = await authorizeSession(c, deps.repo, sessionId, 'upload');
@@ -416,12 +443,42 @@ uploadSessionsRoute.put('/:id/upload', async (c) => {
 
   const sha256Hex = await sha256HexBytes(bytes);
 
-  await deps.storage.putObject(session.object_key, bytes, {
-    contentType: sigCheck.detectedMimeType,
-    sha256Hex,
-    shopId: session.shop_id,
-    documentId: session.document_id,
-  });
+  if (deps.storage.backend === 'kv') {
+    const quota = await deps.quotaRepo.reserveKvWrite(getDailyKvWriteLimit(c));
+    if (!quota.allowed) {
+      c.header('Retry-After', '3600');
+      return errorJson(
+        c,
+        429,
+        'STORAGE_QUOTA_EXHAUSTED',
+        `Daily KV staging upload quota (${quota.limit} writes/day) reached. Retry after 00:00 UTC.`,
+      );
+    }
+  }
+
+  try {
+    await deps.storage.putObject(session.object_key, bytes, {
+      contentType: sigCheck.detectedMimeType,
+      sha256Hex,
+      shopId: session.shop_id,
+      documentId: session.document_id,
+      maxBytes: maxUploadBytes,
+      ttlSeconds: deps.storage.backend === 'kv' ? getKvStagingTtlSeconds(c.env) : undefined,
+    });
+  } catch (err) {
+    if (err instanceof StorageError) {
+      const status =
+        err.code === 'QUOTA_EXHAUSTED'
+          ? 429
+          : err.code === 'FILE_TOO_LARGE'
+            ? 413
+            : err.code === 'ENCRYPTION_CONFIG_MISSING'
+              ? 503
+              : 500;
+      return errorJson(c, status, err.code, err.message);
+    }
+    return errorJson(c, 500, 'PERSISTENCE_FAILED', 'Failed to persist uploaded document.');
+  }
 
   await deps.repo.recordUploadedObject(session.id, session.document_id, {
     actualSizeBytes: bytes.byteLength,
@@ -459,9 +516,7 @@ uploadSessionsRoute.put('/:id/upload', async (c) => {
  */
 uploadSessionsRoute.post('/:id/complete', async (c) => {
   const deps = requireBindings(c);
-  if (!deps) {
-    return errorJson(c, 503, 'BINDINGS_UNAVAILABLE', 'Local D1 or R2 bindings are not configured.');
-  }
+  if ('errorResponse' in deps) return deps.errorResponse;
 
   const sessionId = c.req.param('id');
   const auth = await authorizeSession(c, deps.repo, sessionId, 'complete');
@@ -489,10 +544,19 @@ uploadSessionsRoute.post('/:id/complete', async (c) => {
   }
 
   const head = await deps.storage.headObject(session.object_key);
+  let storageConsistency: 'CONFIRMED' | 'PENDING_PROPAGATION' = 'CONFIRMED';
   if (!head) {
-    return errorJson(c, 409, 'OBJECT_MISSING', 'Uploaded object is missing from private storage.');
-  }
-  if (head.size !== session.expected_size_bytes) {
+    if (
+      deps.storage.backend === 'kv' &&
+      session.sha256_hex &&
+      session.actual_size_bytes === session.expected_size_bytes
+    ) {
+      // KV eventual consistency: authoritative D1 upload record already confirmed PUT.
+      storageConsistency = 'PENDING_PROPAGATION';
+    } else {
+      return errorJson(c, 409, 'OBJECT_MISSING', 'Uploaded object is missing from private storage.');
+    }
+  } else if (head.size !== session.expected_size_bytes) {
     return errorJson(
       c,
       409,
@@ -520,6 +584,7 @@ uploadSessionsRoute.post('/:id/complete', async (c) => {
   return c.json({
     session: updated ? serializeSession(updated) : null,
     idempotentReplay: alreadyCompleted,
+    storageConsistency,
     requestId: c.get('requestId'),
   });
 });
@@ -530,9 +595,7 @@ uploadSessionsRoute.post('/:id/complete', async (c) => {
  */
 uploadSessionsRoute.get('/:id', async (c) => {
   const deps = requireBindings(c);
-  if (!deps) {
-    return errorJson(c, 503, 'BINDINGS_UNAVAILABLE', 'Local D1 or R2 bindings are not configured.');
-  }
+  if ('errorResponse' in deps) return deps.errorResponse;
 
   const sessionId = c.req.param('id');
   const auth = await authorizeSession(c, deps.repo, sessionId, 'get');
@@ -552,9 +615,7 @@ uploadSessionsRoute.get('/:id', async (c) => {
  */
 uploadSessionsRoute.post('/:id/preflight', async (c) => {
   const deps = requireBindings(c);
-  if (!deps) {
-    return errorJson(c, 503, 'BINDINGS_UNAVAILABLE', 'Local D1 or R2 bindings are not configured.');
-  }
+  if ('errorResponse' in deps) return deps.errorResponse;
 
   const sessionId = c.req.param('id');
   const auth = await authorizeSession(c, deps.repo, sessionId, 'preflight');
@@ -607,8 +668,19 @@ uploadSessionsRoute.post('/:id/preflight', async (c) => {
   let actualSize: number | null = head?.size ?? null;
 
   if (!head) {
-    rejectionCode = 'OBJECT_MISSING';
-    rejectionMessage = 'Uploaded object not found in private R2 storage.';
+    if (
+      deps.storage.backend === 'kv' &&
+      session.sha256_hex &&
+      session.actual_size_bytes === session.expected_size_bytes &&
+      session.detected_mime_type
+    ) {
+      // KV eventual consistency: accept authoritative upload metadata verified during PUT.
+      actualSize = session.actual_size_bytes;
+      detectedMime = session.detected_mime_type;
+    } else {
+      rejectionCode = 'OBJECT_MISSING';
+      rejectionMessage = 'Uploaded object not found in private storage.';
+    }
   } else if (head.size === 0) {
     rejectionCode = 'EMPTY_FILE';
     rejectionMessage = 'Stored object is empty.';
@@ -619,11 +691,22 @@ uploadSessionsRoute.post('/:id/preflight', async (c) => {
     rejectionCode = 'SIZE_MISMATCH';
     rejectionMessage = `Stored object size (${head.size}) does not match expected size (${session.expected_size_bytes}).`;
   } else {
-    const bytes = await deps.storage.getObjectBytes(session.object_key);
-    if (!bytes) {
+    let bytes: Uint8Array | null = null;
+    try {
+      bytes = await deps.storage.getObjectBytes(session.object_key);
+    } catch (err) {
+      if (err instanceof StorageError) {
+        rejectionCode = err.code;
+        rejectionMessage = err.message;
+      } else {
+        rejectionCode = 'OBJECT_UNREADABLE';
+        rejectionMessage = 'Failed to read stored object bytes for signature screening.';
+      }
+    }
+    if (!rejectionCode && !bytes) {
       rejectionCode = 'OBJECT_UNREADABLE';
       rejectionMessage = 'Failed to read stored object bytes for signature screening.';
-    } else {
+    } else if (bytes) {
       actualSize = bytes.byteLength;
       const sig = verifyFileSignature(bytes, session.expected_mime_type as AllowedUploadMimeType);
       detectedMime = sig.detectedMimeType;
@@ -699,9 +782,7 @@ uploadSessionsRoute.post('/:id/preflight', async (c) => {
  */
 uploadSessionsRoute.delete('/:id', async (c) => {
   const deps = requireBindings(c);
-  if (!deps) {
-    return errorJson(c, 503, 'BINDINGS_UNAVAILABLE', 'Local D1 or R2 bindings are not configured.');
-  }
+  if ('errorResponse' in deps) return deps.errorResponse;
 
   const sessionId = c.req.param('id');
   const auth = await authorizeSession(c, deps.repo, sessionId, 'delete');

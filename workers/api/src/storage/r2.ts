@@ -7,19 +7,18 @@
  * - Raw document bytes are never logged.
  */
 
-export interface StoredObjectMeta {
-  key: string;
-  size: number;
-  contentType?: string;
-}
+import type { DocumentStorageAdapter, PutObjectOptions, StoredObjectMeta } from './adapter';
 
-export class PrivateR2Storage {
+export type { StoredObjectMeta } from './adapter';
+
+export class PrivateR2Storage implements DocumentStorageAdapter {
+  readonly backend = 'r2' as const;
   constructor(private readonly bucket: R2Bucket) {}
 
   async putObject(
     key: string,
     bytes: Uint8Array,
-    options: { contentType: string; sha256Hex: string; shopId: string; documentId: string },
+    options: PutObjectOptions,
   ): Promise<StoredObjectMeta> {
     await this.bucket.put(key, bytes, {
       httpMetadata: {

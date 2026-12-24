@@ -1,27 +1,42 @@
-# PrintFlow API — Local Development Configuration (M3)
-# WARNING: Strictly LOCAL development bindings only (₹0 Zero-Cost Policy).
-# Do NOT commit production Cloudflare account IDs, database IDs, bucket names, or real secrets here.
+# PrintFlow API — Multi-Environment Configuration (M6.3.1 Hardened, R2-Free)
+# STRICT ₹0 ZERO-COST POLICY:
+# - No R2 bucket binding (requires payment method).
+# - Default top-level environment is strictly LOCAL development ONLY.
+# - Staging & production use clearly marked placeholders — NEVER commit real IDs or secrets here.
+# - All staging/production secrets MUST be set via `wrangler secret put <NAME> --env <env>`.
 
 name = "printflow-api-local"
 main = "src/index.ts"
-compatibility_date = "2024-11-01"
+compatibility_date = "2025-05-01"
+
+# Same-origin Workers Static Assets (requires Wrangler >= 4.20.0 for array `run_worker_first`).
+# Static requests are free & unlimited on Workers Free and do NOT invoke Worker code.
+[assets]
+directory = "../../apps/student-web/dist"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*", "/health"]
 
 [vars]
 ENVIRONMENT = "development"
 API_VERSION = "v1"
 APP_NAME = "PrintFlow API"
 CORS_ALLOWED_ORIGINS = "http://localhost:5173,http://127.0.0.1:5173"
-MAX_UPLOAD_SIZE_BYTES = "26214400"
+# Local dev retains 10 MiB explicit override; staging & production enforce 5 MiB (5242880).
+MAX_UPLOAD_SIZE_BYTES = "10485760"
 UPLOAD_SESSION_TTL_SECONDS = "900"
 DOCUMENT_RETENTION_HOURS = "24"
+KV_STAGING_TTL_SECONDS = "3600"
+DAILY_KV_WRITE_LIMIT = "800"
 RATE_LIMIT_MAX_REQUESTS = "60"
+AGENT_RATE_LIMIT_MAX_REQUESTS = "240"
 RATE_LIMIT_WINDOW_SECONDS = "60"
 QUOTE_TTL_SECONDS = "600"
 PAYMENT_PROVIDER = "mock"
-# Local-only placeholder values. Use .dev.vars (gitignored) for overrides.
+# Local-only placeholder values. Runtime envValidation guard REJECTS these in staging/production.
 INTERNAL_PROCESSOR_SECRET = "local-dev-only-processor-secret-change-me"
 MOCK_PAYMENT_WEBHOOK_SECRET = "local-dev-only-mock-webhook-secret-change-me"
 STATION_KEY_ENCRYPTION_SECRET = "local-dev-only-station-master-key-change-me"
+DOCUMENT_ENCRYPTION_KEY = "local-dev-only-doc-encryption-key-change-me"
 LEASE_TTL_SECONDS = "120"
 
 [[d1_databases]]
@@ -30,6 +45,85 @@ database_name = "printflow-local"
 database_id = "00000000-0000-0000-0000-000000000000"
 migrations_dir = "migrations"
 
-[[r2_buckets]]
-binding = "DOCUMENTS_BUCKET"
-bucket_name = "printflow-documents-local"
+# Local-only KV emulator binding (M6.2 R2-Free encrypted short-TTL staging buffer).
+[[kv_namespaces]]
+binding = "DOCUMENTS_KV"
+id = "00000000000000000000000000000000"
+
+# ---------------------------------------------------------------------------
+# STAGING ENVIRONMENT — PLACEHOLDERS ONLY (do NOT deploy without owner approval)
+# ---------------------------------------------------------------------------
+# Required secrets via `wrangler secret put <NAME> --env staging`:
+#   - INTERNAL_PROCESSOR_SECRET     (CSPRNG >= 32 chars)
+#   - MOCK_PAYMENT_WEBHOOK_SECRET   (CSPRNG >= 32 chars)
+#   - STATION_KEY_ENCRYPTION_SECRET (CSPRNG >= 32 chars)
+#   - DOCUMENT_ENCRYPTION_KEY       (CSPRNG >= 32 chars)
+
+[env.staging]
+name = "printflow-staging"
+
+[env.staging.vars]
+ENVIRONMENT = "staging"
+API_VERSION = "v1"
+APP_NAME = "PrintFlow API (Staging)"
+CORS_ALLOWED_ORIGINS = "https://PLACEHOLDER-STAGING-ORIGIN.workers.dev"
+MAX_UPLOAD_SIZE_BYTES = "5242880"
+UPLOAD_SESSION_TTL_SECONDS = "900"
+DOCUMENT_RETENTION_HOURS = "24"
+KV_STAGING_TTL_SECONDS = "3600"
+DAILY_KV_WRITE_LIMIT = "800"
+RATE_LIMIT_MAX_REQUESTS = "60"
+AGENT_RATE_LIMIT_MAX_REQUESTS = "240"
+RATE_LIMIT_WINDOW_SECONDS = "60"
+QUOTE_TTL_SECONDS = "600"
+PAYMENT_PROVIDER = "mock"
+LEASE_TTL_SECONDS = "120"
+
+[[env.staging.d1_databases]]
+binding = "DB"
+database_name = "printflow-staging"
+database_id = "REPLACE_WITH_STAGING_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+[[env.staging.kv_namespaces]]
+binding = "DOCUMENTS_KV"
+id = "REPLACE_WITH_STAGING_KV_NAMESPACE_ID"
+
+# ---------------------------------------------------------------------------
+# PRODUCTION ENVIRONMENT — PLACEHOLDERS ONLY (future milestone, NOT approved)
+# ---------------------------------------------------------------------------
+# Required secrets via `wrangler secret put <NAME> --env production`:
+#   - INTERNAL_PROCESSOR_SECRET     (CSPRNG >= 32 chars)
+#   - MOCK_PAYMENT_WEBHOOK_SECRET   (CSPRNG >= 32 chars)
+#   - STATION_KEY_ENCRYPTION_SECRET (CSPRNG >= 32 chars)
+#   - DOCUMENT_ENCRYPTION_KEY       (CSPRNG >= 32 chars)
+
+[env.production]
+name = "printflow-production"
+
+[env.production.vars]
+ENVIRONMENT = "production"
+API_VERSION = "v1"
+APP_NAME = "PrintFlow API"
+CORS_ALLOWED_ORIGINS = "https://PLACEHOLDER-PRODUCTION-ORIGIN.example.com"
+MAX_UPLOAD_SIZE_BYTES = "5242880"
+UPLOAD_SESSION_TTL_SECONDS = "900"
+DOCUMENT_RETENTION_HOURS = "24"
+KV_STAGING_TTL_SECONDS = "3600"
+DAILY_KV_WRITE_LIMIT = "800"
+RATE_LIMIT_MAX_REQUESTS = "60"
+AGENT_RATE_LIMIT_MAX_REQUESTS = "240"
+RATE_LIMIT_WINDOW_SECONDS = "60"
+QUOTE_TTL_SECONDS = "600"
+PAYMENT_PROVIDER = "mock"
+LEASE_TTL_SECONDS = "120"
+
+[[env.production.d1_databases]]
+binding = "DB"
+database_name = "printflow-production"
+database_id = "REPLACE_WITH_PRODUCTION_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+[[env.production.kv_namespaces]]
+binding = "DOCUMENTS_KV"
+id = "REPLACE_WITH_PRODUCTION_KV_NAMESPACE_ID"

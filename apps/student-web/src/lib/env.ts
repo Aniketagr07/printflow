@@ -16,6 +16,11 @@ const frontendEnvSchema = z.object({
   VITE_APP_ENV: z
     .enum(['development', 'staging', 'production'])
     .default('development'),
+  VITE_MAX_UPLOAD_SIZE_BYTES: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(5 * 1024 * 1024),
 });
 
 const rawEnv = {
@@ -23,6 +28,7 @@ const rawEnv = {
   VITE_APP_NAME: import.meta.env.VITE_APP_NAME || undefined,
   VITE_DEFAULT_SHOP_ID: import.meta.env.VITE_DEFAULT_SHOP_ID || undefined,
   VITE_APP_ENV: import.meta.env.VITE_APP_ENV || undefined,
+  VITE_MAX_UPLOAD_SIZE_BYTES: import.meta.env.VITE_MAX_UPLOAD_SIZE_BYTES || undefined,
 };
 
 export const env = frontendEnvSchema.parse(rawEnv);

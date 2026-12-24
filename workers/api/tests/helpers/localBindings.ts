@@ -41,6 +41,11 @@ const MIGRATION_0005_PATH = resolve(
   'migrations',
   '0005_m6_security_auto_processing.sql',
 );
+const MIGRATION_0006_PATH = resolve(
+  process.cwd(),
+  'migrations',
+  '0006_m6_2_kv_quota.sql',
+);
 
 export function createTestD1(): { db: D1Database; rawDb: SqliteDb } {
   const rawDb = new DatabaseSync(':memory:');
@@ -50,6 +55,7 @@ export function createTestD1(): { db: D1Database; rawDb: SqliteDb } {
   rawDb.exec(readFileSync(MIGRATION_0003_PATH, 'utf8'));
   rawDb.exec(readFileSync(MIGRATION_0004_PATH, 'utf8'));
   rawDb.exec(readFileSync(MIGRATION_0005_PATH, 'utf8'));
+  rawDb.exec(readFileSync(MIGRATION_0006_PATH, 'utf8'));
 
   const makeStatement = (sql: string, boundArgs: unknown[] = []) => ({
     bind(...args: unknown[]) {
@@ -176,6 +182,59 @@ export function createTestR2(): {
   } as unknown as R2Bucket;
 
   return { bucket, store };
+}
+
+interface StoredKvEntry {
+  value: Uint8Array;
+  metadata: unknown;
+  expiresAtMs?: number;
+}
+
+export function createTestKv(): {
+  kv: KVNamespace;
+  store: Map<string, StoredKvEntry>;
+} {
+  const store = new Map<string, StoredKvEntry>();
+
+  const kv = {
+    async put(
+      key: string,
+      value: ArrayBuffer | Uint8Array | string,
+      options?: { expirationTtl?: number; metadata?: unknown },
+    ) {
+      const bytes =
+        value instanceof Uint8Array
+          ? new Uint8Array(value)
+          : typeof value === 'string'
+            ? new TextEncoder().encode(value)
+            : new Uint8Array(value);
+      const expiresAtMs = options?.expirationTtl
+        ? Date.now() + options.expirationTtl * 1000
+        : undefined;
+      store.set(key, { value: bytes, metadata: options?.metadata ?? null, expiresAtMs });
+    },
+    async getWithMetadata(key: string) {
+      const entry = store.get(key);
+      if (!entry) return { value: null, metadata: null, cacheStatus: null };
+      if (entry.expiresAtMs !== undefined && Date.now() >= entry.expiresAtMs) {
+        store.delete(key);
+        return { value: null, metadata: null, cacheStatus: null };
+      }
+      return {
+        value: entry.value.buffer.slice(
+          entry.value.byteOffset,
+          entry.value.byteOffset + entry.value.byteLength,
+        ),
+        metadata: entry.metadata,
+        cacheStatus: null,
+      };
+    },
+    async delete(key: string) {
+      store.delete(key);
+    },
+  } as unknown as KVNamespace;
+
+  return { kv, store };
 }
 
 export function seedShop(

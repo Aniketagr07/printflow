@@ -142,7 +142,7 @@ class AuthenticatedAgentClient:
         self,
         job: ClaimedProcessingJob,
         *,
-        max_bytes: int = 25 * 1024 * 1024,
+        max_bytes: int = 5 * 1024 * 1024,
         dest_dir: Path | None = None,
     ) -> Path:
         resp = self._signed_request(
@@ -300,7 +300,7 @@ class AuthenticatedAgentClient:
         self,
         job: LeasedJob,
         *,
-        max_bytes: int = 25 * 1024 * 1024,
+        max_bytes: int = 5 * 1024 * 1024,
         dest_dir: Path | None = None,
     ) -> Path:
         """Issue a single-use download token, download document, and verify SHA-256."""

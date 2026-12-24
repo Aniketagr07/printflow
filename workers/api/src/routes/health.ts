@@ -33,8 +33,12 @@ healthRoute.get('/', async (c) => {
       bindings: {
         database: c.env.DB ? 'bound' : 'unbound',
         databaseHealth: databaseStatus,
-        storage: c.env.DOCUMENTS_BUCKET ? 'bound' : 'unbound',
+        storage: c.env.DOCUMENTS_KV ? 'kv' : c.env.DOCUMENTS_BUCKET ? 'r2' : 'unbound',
         queue: c.env.PRINT_JOBS_QUEUE ? 'bound' : 'unbound',
+      },
+      limits: {
+        maxUploadSizeBytes:
+          Number.parseInt(c.env.MAX_UPLOAD_SIZE_BYTES ?? '', 10) || 5 * 1024 * 1024,
       },
     },
     overallStatus === 'ok' ? 200 : 503,

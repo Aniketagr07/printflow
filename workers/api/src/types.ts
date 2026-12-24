@@ -7,8 +7,18 @@
 export interface Bindings {
   /** Cloudflare D1 (SQLite) database binding (local in M2/M3). */
   DB?: D1Database;
-  /** Cloudflare R2 private document storage bucket binding (local in M2/M3). */
+  /** Cloudflare R2 private document storage bucket binding (legacy/local compat). */
   DOCUMENTS_BUCKET?: R2Bucket;
+  /** Cloudflare KV encrypted short-TTL document staging buffer (M6.2 R2-free). */
+  DOCUMENTS_KV?: KVNamespace;
+  /** AES-GCM-256 secret used exclusively by KvDocumentStorage (never exposed). */
+  DOCUMENT_ENCRYPTION_KEY?: string;
+  /** KV staging TTL in seconds (default: 3600 / 1 hour). */
+  KV_STAGING_TTL_SECONDS?: string;
+  /** Conservative atomic daily KV write cap (default: 800, below 1,000 free limit). */
+  DAILY_KV_WRITE_LIMIT?: string;
+  /** Per-minute rate limit for authenticated agent station traffic (default: 240). */
+  AGENT_RATE_LIMIT_MAX_REQUESTS?: string;
   /** Cloudflare Queue producer for future print job dispatch (M4+). */
   PRINT_JOBS_QUEUE?: Queue;
 

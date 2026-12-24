@@ -17,13 +17,22 @@ const DEFAULT_WINDOW_SECONDS = 60;
  * Production deployments should back this with Cloudflare WAF rate limiting or
  * a Durable Object / KV counter.
  */
-export function createRateLimiter(bucketName: string) {
+export interface RateLimiterOptions {
+  limitEnvKey?: 'RATE_LIMIT_MAX_REQUESTS' | 'AGENT_RATE_LIMIT_MAX_REQUESTS';
+  defaultMax?: number;
+}
+
+export function createRateLimiter(bucketName: string, options: RateLimiterOptions = {}) {
   const buckets = new Map<string, RateLimitBucket>();
 
   return createMiddleware<AppEnv>(async (c, next) => {
+    const rawLimit =
+      options.limitEnvKey === 'AGENT_RATE_LIMIT_MAX_REQUESTS'
+        ? c.env.AGENT_RATE_LIMIT_MAX_REQUESTS
+        : c.env.RATE_LIMIT_MAX_REQUESTS;
     const maxRequests = Math.max(
       1,
-      Number.parseInt(c.env.RATE_LIMIT_MAX_REQUESTS ?? '', 10) || DEFAULT_MAX_REQUESTS,
+      Number.parseInt(rawLimit ?? '', 10) || options.defaultMax || DEFAULT_MAX_REQUESTS,
     );
     const windowSeconds = Math.max(
       1,

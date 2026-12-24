@@ -25,12 +25,13 @@ import {
   sha256HexText,
   timingSafeEqualHex,
 } from '../security/crypto';
-import { PrivateR2Storage } from '../storage/r2';
+import { StorageError } from '../storage/adapter';
+import { resolveDocumentStorage } from '../storage/factory';
 import type { ApiErrorResponse, AppEnv } from '../types';
 
 const DEFAULT_LEASE_TTL_SECONDS = 120;
 const DEFAULT_DOWNLOAD_TOKEN_TTL_SECONDS = 120;
-const DEFAULT_MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024;
+const DEFAULT_MAX_DOWNLOAD_BYTES = 5 * 1024 * 1024;
 
 const enrollStationSchema = z.object({
   shopId: z.string().trim().min(2).max(64),
@@ -284,7 +285,13 @@ async function verifyLeaseHeader(
 
 export const agentRoute = new Hono<AppEnv>();
 
-agentRoute.use('*', createRateLimiter('agent_bridge'));
+agentRoute.use(
+  '*',
+  createRateLimiter('agent_bridge', {
+    limitEnvKey: 'AGENT_RATE_LIMIT_MAX_REQUESTS',
+    defaultMax: 240,
+  }),
+);
 
 // ---------------------------------------------------------------------------
 // Admin Endpoints (local/internal key ONLY — never anonymous)
@@ -870,8 +877,15 @@ agentRoute.post('/agent/jobs/:jobId/download-token', async (c) => {
 });
 
 agentRoute.get('/agent/jobs/:jobId/document', async (c) => {
-  if (!c.env.DOCUMENTS_BUCKET) {
-    return errorJson(c, 503, 'BINDINGS_UNAVAILABLE', 'Private R2 storage unavailable.');
+  let storage;
+  try {
+    storage = resolveDocumentStorage(c.env);
+  } catch (err) {
+    if (err instanceof StorageError) return errorJson(c, 503, err.code, err.message);
+    return errorJson(c, 503, 'STORAGE_UNAVAILABLE', 'Document storage initialization failed.');
+  }
+  if (!storage) {
+    return errorJson(c, 503, 'BINDINGS_UNAVAILABLE', 'Private document storage unavailable.');
   }
   const auth = await authenticateAgentRequest(c, new Uint8Array(0));
   if ('response' in auth) return auth.response;
@@ -905,9 +919,25 @@ agentRoute.get('/agent/jobs/:jobId/document', async (c) => {
     return errorJson(c, 410, 'DOCUMENT_DELETED', 'Document is no longer available.');
   }
 
-  const storage = new PrivateR2Storage(c.env.DOCUMENTS_BUCKET);
-  const bytes = await storage.getObjectBytes(doc.object_key);
+  let bytes: Uint8Array | null = null;
+  try {
+    bytes = await storage.getObjectBytes(doc.object_key);
+  } catch (err) {
+    if (err instanceof StorageError) {
+      return errorJson(c, 422, err.code, err.message);
+    }
+    return errorJson(c, 503, 'STORAGE_READ_FAILED', 'Failed to read document from private storage.');
+  }
   if (!bytes) {
+    if (storage.backend === 'kv') {
+      c.header('Retry-After', '5');
+      return errorJson(
+        c,
+        409,
+        'STORAGE_TRANSIENT_MISS',
+        'Document staging object is not yet visible in KV or has expired; retry or re-upload.',
+      );
+    }
     return errorJson(c, 404, 'OBJECT_NOT_FOUND', 'Document object missing from private storage.');
   }
 
@@ -988,8 +1018,15 @@ agentRoute.post('/agent/documents/claim', async (c) => {
 });
 
 agentRoute.get('/agent/documents/:id/download', async (c) => {
-  if (!c.env.DOCUMENTS_BUCKET) {
-    return errorJson(c, 503, 'BINDINGS_UNAVAILABLE', 'Private R2 storage unavailable.');
+  let storage;
+  try {
+    storage = resolveDocumentStorage(c.env);
+  } catch (err) {
+    if (err instanceof StorageError) return errorJson(c, 503, err.code, err.message);
+    return errorJson(c, 503, 'STORAGE_UNAVAILABLE', 'Document storage initialization failed.');
+  }
+  if (!storage) {
+    return errorJson(c, 503, 'BINDINGS_UNAVAILABLE', 'Private document storage unavailable.');
   }
   const auth = await authenticateAgentRequest(c, new Uint8Array(0));
   if ('response' in auth) return auth.response;
@@ -1026,9 +1063,25 @@ agentRoute.get('/agent/documents/:id/download', async (c) => {
     return errorJson(c, 410, 'DOCUMENT_DELETED', 'Document is no longer available.');
   }
 
-  const storage = new PrivateR2Storage(c.env.DOCUMENTS_BUCKET);
-  const bytes = await storage.getObjectBytes(doc.object_key);
+  let bytes: Uint8Array | null = null;
+  try {
+    bytes = await storage.getObjectBytes(doc.object_key);
+  } catch (err) {
+    if (err instanceof StorageError) {
+      return errorJson(c, 422, err.code, err.message);
+    }
+    return errorJson(c, 503, 'STORAGE_READ_FAILED', 'Failed to read document from private storage.');
+  }
   if (!bytes) {
+    if (storage.backend === 'kv') {
+      c.header('Retry-After', '5');
+      return errorJson(
+        c,
+        409,
+        'STORAGE_TRANSIENT_MISS',
+        'Document staging object is not yet visible in KV; retry on next poll cycle.',
+      );
+    }
     return errorJson(c, 404, 'OBJECT_NOT_FOUND', 'Document object missing from private storage.');
   }
 

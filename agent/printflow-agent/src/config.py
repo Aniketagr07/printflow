@@ -57,9 +57,9 @@ class AgentSettings(BaseSettings):
         description="Polling interval in seconds for cloud job checks.",
     )
     max_pdf_size_bytes: int = Field(
-        default=50 * 1024 * 1024,
+        default=5 * 1024 * 1024,
         gt=0,
-        description="Maximum allowed PDF file size in bytes (default: 50 MiB).",
+        description="Maximum allowed PDF file size in bytes (default: 5 MiB; override for local dev).",
     )
     max_pdf_pages: int = Field(
         default=500,

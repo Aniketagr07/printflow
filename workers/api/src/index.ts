@@ -7,6 +7,7 @@ import { healthRoute } from './routes/health';
 import { m3Route } from './routes/m3';
 import { uploadSessionsRoute } from './routes/uploadSessions';
 import { v1Route } from './routes/v1';
+import { validateRuntimeEnv } from './security/envValidation';
 import type { ApiErrorResponse, AppEnv, Bindings } from './types';
 
 const DEFAULT_LOCAL_ORIGINS = ['http://localhost:5173', 'http://127.0.0.1:5173'];
@@ -31,6 +32,23 @@ export function createApp(): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
 
   app.use('*', requestLogger);
+
+  // Fail-closed environment validation guard (M6.3.1): never reveals secret values.
+  app.use('*', async (c, next) => {
+    const check = validateRuntimeEnv(c.env);
+    if (!check.ok) {
+      const body: ApiErrorResponse = {
+        error: {
+          code: 'MISCONFIGURED_ENVIRONMENT',
+          message: `Environment configuration invalid: ${check.issues.join('; ')}`,
+          requestId: c.get('requestId') ?? crypto.randomUUID(),
+          timestamp: new Date().toISOString(),
+        },
+      };
+      return c.json(body, 503);
+    }
+    await next();
+  });
 
   // Strict origin-allowlisted CORS (no wildcard origins).
   app.use(

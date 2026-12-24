@@ -5,6 +5,9 @@ export interface HealthResponse {
   environment?: string;
   timestamp: string;
   bindings?: Record<string, boolean | string>;
+  limits?: {
+    maxUploadSizeBytes?: number;
+  };
 }
 
 export interface ShopContext {
