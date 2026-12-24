@@ -1,0 +1,11 @@
+# PrintFlow Windows Print Agent - M0 Foundation Dependencies
+# Target runtime: Python 3.11+ on Windows
+
+pywin32>=306,<311; sys_platform == "win32"
+requests>=2.31.0,<3.0.0
+pypdf>=4.0.0,<6.0.0
+pydantic>=2.6.0,<3.0.0
+pydantic-settings>=2.2.0,<3.0.0
+tenacity>=8.2.0,<10.0.0
+cryptography>=42.0.0,<45.0.0
+pytest>=8.0.0,<9.0.0

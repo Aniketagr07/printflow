@@ -1,0 +1,39 @@
+# PrintFlow API — Local Development Configuration (M0 Foundation)
+# WARNING: Local dev placeholders only.
+# Do NOT commit production Cloudflare account IDs, database IDs, bucket names, or secrets here.
+
+name = "printflow-api-local"
+main = "src/index.ts"
+compatibility_date = "2024-11-01"
+
+[vars]
+ENVIRONMENT = "development"
+API_VERSION = "v1"
+APP_NAME = "PrintFlow API"
+CORS_ALLOWED_ORIGINS = "http://localhost:5173,http://127.0.0.1:5173"
+
+# ---------------------------------------------------------------------------
+# D1 Database Binding Placeholder (M1+)
+# Replace database_id only via environment-specific deploy config or CI.
+# ---------------------------------------------------------------------------
+# [[d1_databases]]
+# binding = "DB"
+# database_name = "printflow-local"
+# database_id = "00000000-0000-0000-0000-000000000000"
+# migrations_dir = "migrations"
+
+# ---------------------------------------------------------------------------
+# R2 Private Document Storage Binding Placeholder (M1+)
+# Documents must remain private; never expose buckets publicly.
+# ---------------------------------------------------------------------------
+# [[r2_buckets]]
+# binding = "DOCUMENTS_BUCKET"
+# bucket_name = "printflow-documents-local"
+
+# ---------------------------------------------------------------------------
+# Cloudflare Queues Binding Placeholder (M2+)
+# Used for asynchronous print job dispatch and reconciliation workflows.
+# ---------------------------------------------------------------------------
+# [[queues.producers]]
+# binding = "PRINT_JOBS_QUEUE"
+# queue = "printflow-jobs-local"
