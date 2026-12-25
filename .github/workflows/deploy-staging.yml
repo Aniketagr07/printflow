@@ -1,0 +1,137 @@
+name: Deploy Staging (Cloudflare Workers Free)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: printflow-staging-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Typecheck, Test & Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      VITE_API_BASE_URL: https://printflow-staging.aniket-agr2007.workers.dev
+      VITE_APP_NAME: PrintFlow
+      VITE_DEFAULT_SHOP_ID: DEMO-SHOP
+      VITE_APP_ENV: staging
+      VITE_MAX_UPLOAD_SIZE_BYTES: '5242880'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies (strict lockfile)
+        run: npm ci
+
+      - name: Run TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Run Vitest suite
+        run: npm test
+
+      - name: Build shared package
+        run: npm run build --workspace=@printflow/shared
+
+      - name: Build student frontend (staging public config)
+        run: npm run build --workspace=@printflow/student-web
+
+      - name: Build Cloudflare Worker
+        run: npm run build --workspace=@printflow/api
+
+      - name: Validate Wrangler staging bundle (dry run)
+        working-directory: workers/api
+        run: npx wrangler deploy --dry-run --env staging --outdir dist
+
+      - name: Upload student frontend build artifact
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: student-web-dist
+          path: apps/student-web/dist
+          retention-days: 1
+
+  deploy-staging:
+    name: Deploy to Cloudflare Staging
+    needs: validate
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: staging
+      url: https://printflow-staging.aniket-agr2007.workers.dev
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Verify required Cloudflare secrets are configured
+        env:
+          CF_TOKEN_PRESENT: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
+          CF_ACCOUNT_PRESENT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
+        run: |
+          if [ "$CF_TOKEN_PRESENT" != "true" ] || [ "$CF_ACCOUNT_PRESENT" != "true" ]; then
+            echo "::error::Missing required GitHub repository secrets: CLOUDFLARE_API_TOKEN and/or CLOUDFLARE_ACCOUNT_ID."
+            exit 1
+          fi
+
+      - name: Install dependencies (strict lockfile)
+        run: npm ci
+
+      - name: Download student frontend build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: student-web-dist
+          path: apps/student-web/dist
+
+      - name: Deploy Worker & Static Assets to Staging (no remote D1 migrations)
+        working-directory: workers/api
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler deploy --env staging
+
+      - name: Verify staging /health endpoint
+        run: |
+          set -euo pipefail
+          URL="https://printflow-staging.aniket-agr2007.workers.dev/health"
+          for attempt in 1 2 3 4 5; do
+            BODY="$(curl -fsS --max-time 15 "$URL" || true)"
+            if [ -n "$BODY" ]; then
+              echo "Health attempt ${attempt}: ${BODY}"
+              node -e '
+                const d = JSON.parse(process.argv[1]);
+                if (d.status !== "ok") throw new Error("Expected status=ok, got " + d.status);
+                if (d.environment !== "staging") throw new Error("Expected environment=staging, got " + d.environment);
+                if (d.bindings?.databaseHealth !== "ok") throw new Error("Expected databaseHealth=ok");
+                if (d.bindings?.storage !== "kv") throw new Error("Expected storage=kv");
+                console.log("Staging health verified:", d.environment, d.status);
+              ' "$BODY" && exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::Staging health check failed after 5 attempts."
+          exit 1
