@@ -79,6 +79,54 @@
       "error_code": null,
       "error_message": null,
       "notes": "Simulation completed \u2014 no physical pages were printed. (completion_mode=SIMULATED)"
+    },
+    {
+      "spooler_job_id": "sim_8d0877ee058c",
+      "job_id": "job_108442aa8da04d18",
+      "printer_id": "vprt_bw_laser_a",
+      "printer_name": "Printer A \u2014 B&W Laser (Simulated)",
+      "document_name": "printflow_pjob_3c373926fc2a40d68fb0ea78adfff21e.pdf",
+      "document_sha256": "8090ce7ccbe3fba5827da4c2d082e98949bdb2b8db4d703a06973042081d78a8",
+      "page_count": 3,
+      "settings": {
+        "copies": 1,
+        "color": false,
+        "duplex": false,
+        "paper_size": "A4"
+      },
+      "state": "COMPLETED",
+      "completion_mode": "SIMULATED",
+      "pages_printed": 3,
+      "started_at": "2026-12-25T03:46:06.346936+00:00",
+      "completed_at": "2026-12-25T03:46:06.383816+00:00",
+      "fault": null,
+      "error_code": null,
+      "error_message": null,
+      "notes": "Simulation completed \u2014 no physical pages were printed. (completion_mode=SIMULATED)"
+    },
+    {
+      "spooler_job_id": "sim_6ed8bd064d37",
+      "job_id": "job_f291ed01a8ff458a",
+      "printer_id": "vprt_bw_laser_a",
+      "printer_name": "Printer A \u2014 B&W Laser (Simulated)",
+      "document_name": "printflow_pjob_b4aa3c1e7ef54d809d7c1f53f88ad4ee.pdf",
+      "document_sha256": "8090ce7ccbe3fba5827da4c2d082e98949bdb2b8db4d703a06973042081d78a8",
+      "page_count": 3,
+      "settings": {
+        "copies": 1,
+        "color": false,
+        "duplex": false,
+        "paper_size": "A4"
+      },
+      "state": "COMPLETED",
+      "completion_mode": "SIMULATED",
+      "pages_printed": 3,
+      "started_at": "2026-12-25T07:48:52.809424+00:00",
+      "completed_at": "2026-12-25T07:48:52.845725+00:00",
+      "fault": null,
+      "error_code": null,
+      "error_message": null,
+      "notes": "Simulation completed \u2014 no physical pages were printed. (completion_mode=SIMULATED)"
     }
   ]
 }
