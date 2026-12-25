@@ -75,6 +75,21 @@ export function confirmOrderCollection(
   );
 }
 
+export function reissueCollectionToken(
+  orderId: string,
+  orderAccessToken?: string | null,
+): Promise<CollectionResponse & { reissued?: boolean }> {
+  return requestJson<CollectionResponse & { reissued?: boolean }>(
+    `/api/v1/orders/${encodeURIComponent(orderId)}/collection/reissue`,
+    {
+      method: 'POST',
+      headers: {
+        ...(orderAccessToken ? { Authorization: `Bearer ${orderAccessToken}` } : {}),
+      },
+    },
+  );
+}
+
 export function unlockSimulatedLocker(input: {
   shopId: string;
   collectionToken: string;

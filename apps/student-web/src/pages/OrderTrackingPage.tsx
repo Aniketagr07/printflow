@@ -15,8 +15,10 @@ import {
   confirmOrderCollection,
   createCollectionSession,
   getCollectionStatus,
+  reissueCollectionToken,
   unlockSimulatedLocker,
 } from '../api/collection';
+import { QrCodeSvg } from '../components/ui/QrCodeSvg';
 import {
   ApiError,
   deliverMockWebhook,
@@ -137,6 +139,21 @@ export function OrderTrackingPage() {
       setCollectionToken(null);
       setScannerMessage('Collection explicitly confirmed. Compartment released.');
       void queryClient.invalidateQueries({ queryKey: ['collection', orderId] });
+    },
+  });
+
+  const reissueMutation = useMutation({
+    mutationFn: () => reissueCollectionToken(orderId, orderAccessToken),
+    onSuccess: (res) => {
+      if (res.collectionToken) {
+        setCollectionToken(res.collectionToken);
+        setScannerInput(res.collectionToken);
+        setScannerMessage('Fresh QR token issued. Previous token has been invalidated.');
+      }
+      void queryClient.invalidateQueries({ queryKey: ['collection', orderId] });
+    },
+    onError: (err) => {
+      setScannerMessage(err instanceof ApiError ? err.message : 'Token reissuance failed.');
     },
   });
 
@@ -292,15 +309,27 @@ export function OrderTrackingPage() {
                 </dd>
               </dl>
 
-              {collectionToken && (
-                <div className="rounded-lg border border-dashed border-indigo-300 bg-white p-3 text-center">
+              {collectionToken ? (
+                <div className="flex flex-col items-center gap-2 rounded-lg border border-indigo-200 bg-white p-4 text-center">
+                  <QrCodeSvg value={collectionToken} label="Collection pass QR code" />
                   <p className="text-[11px] font-medium uppercase tracking-wide text-indigo-700">
-                    One-time simulated QR payload (in-memory only)
+                    One-time simulated QR code (in-memory only)
                   </p>
-                  <p className="mt-1 break-all font-mono text-[11px] text-slate-900">
+                  <p className="break-all font-mono text-[10px] text-slate-600">
                     {collectionToken}
                   </p>
                 </div>
+              ) : (
+                collectionQuery.data.collection.status === 'READY' && (
+                  <Button
+                    variant="secondary"
+                    className="min-h-[44px]"
+                    disabled={reissueMutation.isPending}
+                    onClick={() => reissueMutation.mutate()}
+                  >
+                    Reissue collection QR token
+                  </Button>
+                )
               )}
 
               {collectionQuery.data.collection.status === 'READY' && (

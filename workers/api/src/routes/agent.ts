@@ -1,5 +1,7 @@
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
+import { CollectionRepository } from '../database/collectionRepository';
+import { LockerCommandRepository } from '../database/lockerCommandRepository';
 import { M3Repository } from '../database/m3Repository';
 import { M6Repository } from '../database/m6Repository';
 import {
@@ -1209,4 +1211,177 @@ agentRoute.get('/admin/jobs/:jobId/events', async (c) => {
   if (!job) return errorJson(c, 404, 'JOB_NOT_FOUND', 'Print job not found.');
   const events = await m4Repo.getJobEvents(job.id);
   return c.json({ job: serializeJob(job), events, requestId: c.get('requestId') });
+});
+
+// ---------------------------------------------------------------------------
+// M7.2.1 Authenticated Locker Command Bridge (reuses M4 HMAC station auth)
+// ---------------------------------------------------------------------------
+
+agentRoute.post('/agent/lockers/poll', async (c) => {
+  const rawBytes = new Uint8Array(await c.req.arrayBuffer());
+  const auth = await authenticateAgentRequest(c, rawBytes);
+  if ('response' in auth) return auth.response;
+
+  const cmdRepo = new LockerCommandRepository(c.env.DB!);
+  const now = new Date();
+  const nowIso = now.toISOString();
+  await cmdRepo.expireStaleCommands(nowIso);
+
+  const leaseTtl = Math.max(
+    30,
+    Number.parseInt(c.env.LEASE_TTL_SECONDS ?? '', 10) || DEFAULT_LEASE_TTL_SECONDS,
+  );
+  const leaseToken = generateLeaseToken();
+  const leaseTokenHash = await sha256HexText(leaseToken);
+  const leaseExpiresAt = new Date(now.getTime() + leaseTtl * 1000).toISOString();
+
+  const cmd = await cmdRepo.leaseNextCommand({
+    shopId: auth.station.shop_id,
+    stationId: auth.station.id,
+    leaseTokenHash,
+    leaseExpiresAt,
+    nowIso,
+  });
+
+  if (!cmd) {
+    return c.json({ command: null, requestId: c.get('requestId') });
+  }
+
+  return c.json({
+    command: {
+      commandId: cmd.id,
+      shopId: cmd.shop_id,
+      lockerBankId: cmd.locker_bank_id,
+      compartmentId: cmd.compartment_id,
+      orderId: cmd.order_id,
+      collectionSessionId: cmd.collection_session_id,
+      commandType: cmd.command_type,
+      status: cmd.status,
+      attemptCount: cmd.attempt_count,
+      leaseExpiresAt: cmd.lease_expires_at,
+      expiresAt: cmd.expires_at,
+    },
+    leaseToken,
+    requestId: c.get('requestId'),
+  });
+});
+
+agentRoute.post('/agent/lockers/commands/:commandId/acknowledge', async (c) => {
+  const rawBytes = new Uint8Array(await c.req.arrayBuffer());
+  const auth = await authenticateAgentRequest(c, rawBytes);
+  if ('response' in auth) return auth.response;
+
+  const cmdRepo = new LockerCommandRepository(c.env.DB!);
+  const cmd = await cmdRepo.getById(c.req.param('commandId'));
+  if (!cmd) return errorJson(c, 404, 'COMMAND_NOT_FOUND', 'Locker command not found.');
+  if (cmd.shop_id !== auth.station.shop_id || cmd.claimed_by_station_id !== auth.station.id) {
+    return errorJson(c, 403, 'COMMAND_LEASE_DENIED', 'Command not owned by this station.');
+  }
+  const ok = await cmdRepo.acknowledgeCommand(cmd.id, auth.station.id, new Date().toISOString());
+  if (!ok) return errorJson(c, 409, 'INVALID_STATE', `Command cannot be acknowledged from '${cmd.status}'.`);
+  return c.json({ commandId: cmd.id, status: 'ACKNOWLEDGED', requestId: c.get('requestId') });
+});
+
+agentRoute.post('/agent/lockers/commands/:commandId/complete', async (c) => {
+  const rawBytes = new Uint8Array(await c.req.arrayBuffer());
+  const auth = await authenticateAgentRequest(c, rawBytes);
+  if ('response' in auth) return auth.response;
+
+  const cmdRepo = new LockerCommandRepository(c.env.DB!);
+  const colRepo = new CollectionRepository(c.env.DB!);
+  const cmd = await cmdRepo.getById(c.req.param('commandId'));
+  if (!cmd) return errorJson(c, 404, 'COMMAND_NOT_FOUND', 'Locker command not found.');
+  if (cmd.shop_id !== auth.station.shop_id || cmd.claimed_by_station_id !== auth.station.id) {
+    return errorJson(c, 403, 'COMMAND_LEASE_DENIED', 'Command not owned by this station.');
+  }
+  const nowIso = new Date().toISOString();
+  const ok = await cmdRepo.completeCommand({ commandId: cmd.id, stationId: auth.station.id, nowIso });
+  if (!ok) return errorJson(c, 409, 'INVALID_STATE', `Command cannot be completed from '${cmd.status}'.`);
+
+  await colRepo.appendEvent({
+    compartmentId: cmd.compartment_id,
+    shopId: cmd.shop_id,
+    orderId: cmd.order_id,
+    collectionSessionId: cmd.collection_session_id,
+    eventType: `AGENT_${cmd.command_type}_COMPLETED`,
+    actorType: 'SIMULATOR',
+    actorId: auth.station.id,
+    nowIso,
+  });
+
+  return c.json({ commandId: cmd.id, status: 'COMPLETED', requestId: c.get('requestId') });
+});
+
+agentRoute.post('/agent/lockers/commands/:commandId/fail', async (c) => {
+  const rawBytes = new Uint8Array(await c.req.arrayBuffer());
+  const auth = await authenticateAgentRequest(c, rawBytes);
+  if ('response' in auth) return auth.response;
+
+  let body: unknown = {};
+  try {
+    body = JSON.parse(new TextDecoder().decode(rawBytes));
+  } catch {
+    body = {};
+  }
+  const parsed = z
+    .object({
+      status: z.enum(['FAILED', 'UNKNOWN', 'RECONCILIATION_REQUIRED']).default('UNKNOWN'),
+      errorCode: z.string().trim().min(1).max(64).default('LOCKER_ERROR'),
+      errorMessage: z.string().trim().min(1).max(500).default('Simulated locker command failed.'),
+    })
+    .safeParse(body);
+  if (!parsed.success) return errorJson(c, 400, 'VALIDATION_ERROR', 'Invalid fail payload.');
+
+  const cmdRepo = new LockerCommandRepository(c.env.DB!);
+  const cmd = await cmdRepo.getById(c.req.param('commandId'));
+  if (!cmd) return errorJson(c, 404, 'COMMAND_NOT_FOUND', 'Locker command not found.');
+  if (cmd.shop_id !== auth.station.shop_id || cmd.claimed_by_station_id !== auth.station.id) {
+    return errorJson(c, 403, 'COMMAND_LEASE_DENIED', 'Command not owned by this station.');
+  }
+  const ok = await cmdRepo.failCommand({
+    commandId: cmd.id,
+    stationId: auth.station.id,
+    targetStatus: parsed.data.status,
+    resultCode: parsed.data.errorCode,
+    resultMessage: parsed.data.errorMessage,
+    nowIso: new Date().toISOString(),
+  });
+  if (!ok) return errorJson(c, 409, 'INVALID_STATE', `Command cannot fail from '${cmd.status}'.`);
+  return c.json({ commandId: cmd.id, status: parsed.data.status, requestId: c.get('requestId') });
+});
+
+agentRoute.post('/agent/lockers/door-event', async (c) => {
+  const rawBytes = new Uint8Array(await c.req.arrayBuffer());
+  const auth = await authenticateAgentRequest(c, rawBytes);
+  if ('response' in auth) return auth.response;
+
+  let body: unknown;
+  try {
+    body = JSON.parse(new TextDecoder().decode(rawBytes));
+  } catch {
+    return errorJson(c, 400, 'INVALID_JSON', 'Request body must be valid JSON.');
+  }
+  const parsed = z
+    .object({
+      compartmentId: z.string().trim().min(2).max(64),
+      eventType: z.enum(['OPEN', 'CLOSE', 'TIMEOUT', 'SENSOR_FAULT']),
+    })
+    .safeParse(body);
+  if (!parsed.success) return errorJson(c, 400, 'VALIDATION_ERROR', 'Invalid door event payload.');
+
+  const colRepo = new CollectionRepository(c.env.DB!);
+  const comp = await colRepo.getCompartment(parsed.data.compartmentId);
+  if (!comp) return errorJson(c, 404, 'COMPARTMENT_NOT_FOUND', 'Compartment not found.');
+  if (comp.shop_id !== auth.station.shop_id) {
+    return errorJson(c, 403, 'SHOP_MISMATCH', 'Compartment belongs to another shop.');
+  }
+
+  const updated = await colRepo.recordDoorEvent({
+    compartmentId: comp.id,
+    eventType: parsed.data.eventType,
+    nowIso: new Date().toISOString(),
+    actorType: 'SIMULATOR',
+    actorId: auth.station.id,
+  });
+  return c.json({ compartment: updated, requestId: c.get('requestId') });
 });

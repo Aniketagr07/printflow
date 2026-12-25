@@ -19,6 +19,7 @@ import {
   type CollectionSessionRow,
   type LockerCompartmentRow,
 } from '../database/collectionRepository';
+import { LockerCommandRepository } from '../database/lockerCommandRepository';
 import { M3Repository, type OrderRow } from '../database/m3Repository';
 import { M4Repository } from '../database/m4Repository';
 import { M6Repository } from '../database/m6Repository';
@@ -349,6 +350,94 @@ collectionRoute.post('/orders/:id/collection/revoke', async (c) => {
   return c.json({ revoked: true, orderId: order.id, requestId: c.get('requestId') });
 });
 
+/**
+ * POST /api/v1/orders/:id/collection/reissue
+ * Secure recovery: never retrieves old token from hash.
+ * Atomically revokes previous unconsumed READY token and issues a fresh 256-bit token
+ * bound to the exact same compartment.
+ */
+collectionRoute.post('/orders/:id/collection/reissue', async (c) => {
+  if (!c.env.DB) return errorJson(c, 503, 'BINDINGS_UNAVAILABLE', 'Local D1 unavailable.');
+
+  const m3Repo = new M3Repository(c.env.DB);
+  const m6Repo = new M6Repository(c.env.DB);
+  const colRepo = new CollectionRepository(c.env.DB);
+
+  const order = await m3Repo.getOrderById(c.req.param('id'));
+  if (!order) return errorJson(c, 404, 'ORDER_NOT_FOUND', 'Order not found.');
+
+  const authErr = await verifyOrderCredential(c, m6Repo, order);
+  if (authErr) return authErr;
+
+  if (order.status !== 'PAID') {
+    return errorJson(c, 409, 'ORDER_NOT_PAID', 'Order is no longer eligible for collection.');
+  }
+
+  const existing = await colRepo.getByOrderId(order.id);
+  if (!existing) {
+    return errorJson(c, 404, 'COLLECTION_NOT_FOUND', 'No collection session exists for this order.');
+  }
+  if (existing.status !== 'READY' || existing.token_consumed_at !== null || existing.revoked_at !== null) {
+    return errorJson(
+      c,
+      409,
+      'REISSUE_NOT_ALLOWED',
+      `Cannot reissue token in state '${existing.status}'. Operator reconciliation required.`,
+    );
+  }
+
+  const comp = await colRepo.getCompartment(existing.compartment_id);
+  if (!comp || comp.status === 'FAULT' || comp.status === 'OUT_OF_SERVICE') {
+    return errorJson(
+      c,
+      409,
+      'COMPARTMENT_UNAVAILABLE',
+      'Assigned compartment is faulted or out of service; operator reconciliation required.',
+    );
+  }
+
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const newRawToken = generateCollectionToken();
+  const newTokenHash = await sha256HexText(newRawToken);
+  const newExpiresAt = new Date(now.getTime() + DEFAULT_COLLECTION_TTL_SECONDS * 1000).toISOString();
+
+  const updated = await colRepo.reissueTokenAtomic({
+    orderId: order.id,
+    shopId: order.shop_id,
+    newTokenHash,
+    newExpiresAt,
+    nowIso,
+  });
+  if (!updated) {
+    return errorJson(
+      c,
+      409,
+      'REISSUE_CONFLICT',
+      'Concurrent reissuance or state change occurred. Please refresh and try again.',
+    );
+  }
+
+  await colRepo.appendEvent({
+    compartmentId: updated.compartment_id,
+    shopId: updated.shop_id,
+    orderId: updated.order_id,
+    collectionSessionId: updated.id,
+    eventType: 'TOKEN_REISSUED',
+    actorType: 'STUDENT',
+    metadata: { completionMode: 'SIMULATED' },
+    nowIso,
+  });
+
+  return c.json({
+    collection: serializeCollection(updated, comp),
+    collectionToken: newRawToken,
+    qrPayload: newRawToken,
+    reissued: true,
+    requestId: c.get('requestId'),
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Simulated QR Scanner / Locker Controller Unlock Endpoint
 // ---------------------------------------------------------------------------
@@ -424,6 +513,21 @@ collectionRoute.post('/collection/unlock', async (c) => {
     );
   }
 
+  const cmdRepo = new LockerCommandRepository(c.env.DB);
+  const comp = await colRepo.getCompartment(session.compartment_id);
+  const command = await cmdRepo.enqueueCommand({
+    id: generateId('lcmd'),
+    shopId: session.shop_id,
+    lockerBankId: comp?.locker_bank_id ?? 'locker_bank_demo_01',
+    compartmentId: session.compartment_id,
+    orderId: session.order_id,
+    collectionSessionId: session.id,
+    commandType: 'UNLOCK',
+    idempotencyKey: `unlock:${session.id}`,
+    expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+    nowIso,
+  });
+
   await colRepo.appendEvent({
     compartmentId: session.compartment_id,
     shopId: session.shop_id,
@@ -431,15 +535,15 @@ collectionRoute.post('/collection/unlock', async (c) => {
     collectionSessionId: session.id,
     eventType: 'UNLOCK_ISSUED',
     actorType: 'SIMULATOR',
-    metadata: { completionMode: 'SIMULATED' },
+    metadata: { completionMode: 'SIMULATED', commandId: command.id },
     nowIso,
   });
 
   const updated = await colRepo.getByOrderId(session.order_id);
-  const comp = await colRepo.getCompartment(session.compartment_id);
   return c.json({
     unlocked: true,
     compartmentId: session.compartment_id,
+    commandId: command.id,
     collection: updated ? serializeCollection(updated, comp) : null,
     simulationNotice: 'Simulated unlock only — no physical lock was energized.',
     requestId: c.get('requestId'),

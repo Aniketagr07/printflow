@@ -510,6 +510,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _print_json(
                     {
                         "locker_bank_id": "locker_bank_demo_01",
+                        "state_authority": "DIAGNOSTIC_LOCAL_CACHE (D1 is authoritative)",
                         "simulated_only": True,
                         "total": len(comps),
                         "available": sum(1 for c in comps if c.status == "AVAILABLE"),

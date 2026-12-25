@@ -348,3 +348,61 @@ class AuthenticatedAgentClient:
         out_path = target_dir / f"printflow_{job.job_id}.pdf"
         out_path.write_bytes(raw)
         return out_path
+
+    # ------------------------------------------------------------------
+    # M7.2.1 Authenticated Locker Command Bridge (reuses M4 HMAC auth)
+    # ------------------------------------------------------------------
+
+    def poll_locker_command(self) -> dict[str, Any] | None:
+        resp = self._signed_request("POST", "/api/v1/agent/lockers/poll", payload={})
+        data = self._parse_json_or_raise(resp)
+        if not data.get("command"):
+            return None
+        return {"command": data["command"], "leaseToken": data["leaseToken"]}
+
+    def acknowledge_locker_command(self, command_id: str) -> dict[str, Any]:
+        resp = self._signed_request(
+            "POST",
+            f"/api/v1/agent/lockers/commands/{command_id}/acknowledge",
+            payload={},
+        )
+        return self._parse_json_or_raise(resp)
+
+    def complete_locker_command(self, command_id: str) -> dict[str, Any]:
+        resp = self._signed_request(
+            "POST",
+            f"/api/v1/agent/lockers/commands/{command_id}/complete",
+            payload={},
+        )
+        return self._parse_json_or_raise(resp)
+
+    def fail_locker_command(
+        self,
+        command_id: str,
+        *,
+        status: str = "UNKNOWN",
+        error_code: str = "LOCKER_ERROR",
+        error_message: str = "Simulated locker command failed.",
+    ) -> dict[str, Any]:
+        resp = self._signed_request(
+            "POST",
+            f"/api/v1/agent/lockers/commands/{command_id}/fail",
+            payload={
+                "status": status,
+                "errorCode": error_code,
+                "errorMessage": error_message,
+            },
+        )
+        return self._parse_json_or_raise(resp)
+
+    def report_locker_door_event(
+        self,
+        compartment_id: str,
+        event_type: str,
+    ) -> dict[str, Any]:
+        resp = self._signed_request(
+            "POST",
+            "/api/v1/agent/lockers/door-event",
+            payload={"compartmentId": compartment_id, "eventType": event_type},
+        )
+        return self._parse_json_or_raise(resp)
