@@ -46,6 +46,11 @@ const MIGRATION_0006_PATH = resolve(
   'migrations',
   '0006_m6_2_kv_quota.sql',
 );
+const MIGRATION_0007_PATH = resolve(
+  process.cwd(),
+  'migrations',
+  '0007_m7_2_smart_collection.sql',
+);
 
 export function createTestD1(): { db: D1Database; rawDb: SqliteDb } {
   const rawDb = new DatabaseSync(':memory:');
@@ -56,6 +61,7 @@ export function createTestD1(): { db: D1Database; rawDb: SqliteDb } {
   rawDb.exec(readFileSync(MIGRATION_0004_PATH, 'utf8'));
   rawDb.exec(readFileSync(MIGRATION_0005_PATH, 'utf8'));
   rawDb.exec(readFileSync(MIGRATION_0006_PATH, 'utf8'));
+  rawDb.exec(readFileSync(MIGRATION_0007_PATH, 'utf8'));
 
   const makeStatement = (sql: string, boundArgs: unknown[] = []) => ({
     bind(...args: unknown[]) {

@@ -10,6 +10,8 @@ import json
 import sys
 from collections.abc import Sequence
 
+from pathlib import Path
+
 from src.cloud.agent_client import AuthenticatedAgentClient
 from src.cloud.orchestrator import AgentJobOrchestrator
 from src.config import AgentSettings, load_settings
@@ -18,6 +20,15 @@ from src.logging_config import configure_logging
 from src.monitoring.health import build_health_report
 from src.printing.engine import LocalPrintingEngine
 from src.printing.models import PrintSettings
+from src.hardware.locker_sim import VirtualLockerSimulator
+from src.printing.simulator import (
+    FaultType,
+    PrinterMode,
+    SimulatedPrinterDiscoveryService,
+    SimulatedSpoolerAdapter,
+    VirtualPrinterRegistry,
+    create_spooler_adapter,
+)
 from src.printing.win32_discovery import PrinterDiscoveryService
 from src.queue.ledger import JobNotFoundError, JobState, LedgerError, SQLiteJobLedger
 from src.security.secret_store import (
@@ -118,6 +129,57 @@ def _build_parser() -> argparse.ArgumentParser:
     agent_run = agent_sub.add_parser("run", help="Continuously poll until interrupted (Ctrl+C).")
     agent_run.add_argument("--max-cycles", type=int, default=None)
     agent_jobs = agent_sub.add_parser("jobs", help="Inspect local ledger jobs.")
+
+    # simulator (M7.1 local-only virtual printer admin controls)
+    sim_parser = sub.add_parser(
+        "simulator",
+        help="Local-only M7.1 virtual printer simulator controls (never exposed publicly).",
+    )
+    sim_sub = sim_parser.add_subparsers(dest="action", required=True)
+    sim_sub.add_parser("status", help="Show virtual printers, capabilities, and queue counts.")
+    sim_pause = sim_sub.add_parser("pause", help="Pause a virtual printer.")
+    sim_pause.add_argument("printer")
+    sim_resume = sim_sub.add_parser("resume", help="Resume a virtual printer.")
+    sim_resume.add_argument("printer")
+    sim_offline = sim_sub.add_parser("offline", help="Set a virtual printer offline.")
+    sim_offline.add_argument("printer")
+    sim_online = sim_sub.add_parser("online", help="Restore a virtual printer online.")
+    sim_online.add_argument("printer")
+    sim_fault = sim_sub.add_parser("fault", help="Inject a deterministic fault.")
+    sim_fault.add_argument("printer")
+    sim_fault.add_argument(
+        "--type",
+        required=True,
+        choices=[f.value for f in FaultType if f != FaultType.NONE],
+    )
+    sim_clear = sim_sub.add_parser("clear-fault", help="Clear faults on a virtual printer.")
+    sim_clear.add_argument("printer")
+    sim_speed = sim_sub.add_parser("speed", help="Configure simulated printing speed (pages/sec).")
+    sim_speed.add_argument("printer")
+    sim_speed.add_argument("--pps", type=float, required=True)
+    sim_jobs = sim_sub.add_parser("jobs", help="List persistent simulated job history.")
+    sim_jobs.add_argument("--printer", default=None)
+
+    # locker (M7.2 local-only virtual locker simulator admin controls)
+    locker_parser = sub.add_parser(
+        "locker",
+        help="Local-only M7.2 virtual locker simulator controls (no physical hardware).",
+    )
+    locker_sub = locker_parser.add_subparsers(dest="action", required=True)
+    locker_sub.add_parser("status", help="Show locker bank occupancy summary.")
+    locker_sub.add_parser("list", help="List all virtual compartments.")
+    lk_inspect = locker_sub.add_parser("inspect", help="Inspect one virtual compartment.")
+    lk_inspect.add_argument("compartment")
+    lk_open = locker_sub.add_parser("open", help="Manually open a compartment door (simulated).")
+    lk_open.add_argument("compartment")
+    lk_close = locker_sub.add_parser("close", help="Simulate closing a compartment door.")
+    lk_close.add_argument("compartment")
+    lk_fault = locker_sub.add_parser("fault", help="Inject a simulated locker fault.")
+    lk_fault.add_argument("compartment")
+    lk_fault.add_argument("--type", default="SENSOR_FAULT", choices=["SENSOR_FAULT", "DOOR_FAULT"])
+    lk_clear = locker_sub.add_parser("clear-fault", help="Clear a simulated locker fault.")
+    lk_clear.add_argument("compartment")
+    locker_sub.add_parser("events", help="List virtual locker event history.")
     agent_jobs_sub = agent_jobs.add_subparsers(dest="jobs_action", required=True)
     agent_jobs_sub.add_parser("list", help="List local print jobs.")
     aj_status = agent_jobs_sub.add_parser("status", help="Inspect a local print job.")
@@ -319,10 +381,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 1
 
             ledger = _create_ledger(settings)
-            engine = LocalPrintingEngine(
-                ledger=ledger,
-                default_printer_name=settings.default_printer_name,
-            )
+            if settings.printer_mode == PrinterMode.SIMULATED.value:
+                sim_registry = VirtualPrinterRegistry(
+                    state_path=Path(settings.simulator_state_path)
+                )
+                engine = LocalPrintingEngine(
+                    ledger=ledger,
+                    discovery=SimulatedPrinterDiscoveryService(sim_registry),  # type: ignore[arg-type]
+                    spooler=SimulatedSpoolerAdapter(
+                        registry=sim_registry,
+                        speed_multiplier=settings.simulator_speed_multiplier,
+                    ),
+                    default_printer_name=settings.default_printer_name,
+                )
+            else:
+                engine = LocalPrintingEngine(
+                    ledger=ledger,
+                    spooler=create_spooler_adapter(PrinterMode.WINDOWS),
+                    default_printer_name=settings.default_printer_name,
+                )
             client = AuthenticatedAgentClient(
                 api_base_url=settings.api_base_url,
                 credentials=creds,
@@ -379,6 +456,92 @@ def main(argv: Sequence[str] | None = None) -> int:
                     return 1
                 _print_json(updated.to_dict())
                 return 0
+
+    if args.command == "simulator":
+        registry = VirtualPrinterRegistry(state_path=Path(settings.simulator_state_path))
+        try:
+            if args.action == "status":
+                _print_json(
+                    {
+                        "mode": PrinterMode.SIMULATED.value,
+                        "printers": [
+                            {
+                                **p.to_dict(),
+                                "active_queue": registry.active_job_count(p.printer_id),
+                            }
+                            for p in registry.list_printers()
+                        ],
+                    }
+                )
+                return 0
+            if args.action == "pause":
+                _print_json(registry.pause(args.printer).to_dict())
+                return 0
+            if args.action == "resume":
+                _print_json(registry.resume(args.printer).to_dict())
+                return 0
+            if args.action == "offline":
+                _print_json(registry.set_offline(args.printer).to_dict())
+                return 0
+            if args.action == "online":
+                _print_json(registry.set_online(args.printer).to_dict())
+                return 0
+            if args.action == "fault":
+                _print_json(registry.set_fault(args.printer, FaultType(args.type)).to_dict())
+                return 0
+            if args.action == "clear-fault":
+                _print_json(registry.clear_fault(args.printer).to_dict())
+                return 0
+            if args.action == "speed":
+                _print_json(registry.set_speed(args.printer, args.pps).to_dict())
+                return 0
+            if args.action == "jobs":
+                _print_json([j.to_dict() for j in registry.list_job_records(args.printer)])
+                return 0
+        except KeyError as exc:
+            _print_json({"error": "PRINTER_NOT_FOUND", "message": str(exc)})
+            return 1
+
+    if args.command == "locker":
+        locker = VirtualLockerSimulator(state_path=Path(settings.locker_state_path))
+        try:
+            if args.action == "status":
+                comps = locker.list_compartments()
+                _print_json(
+                    {
+                        "locker_bank_id": "locker_bank_demo_01",
+                        "simulated_only": True,
+                        "total": len(comps),
+                        "available": sum(1 for c in comps if c.status == "AVAILABLE"),
+                        "occupied": sum(1 for c in comps if c.status != "AVAILABLE"),
+                        "faulted": sum(1 for c in comps if c.status == "FAULT"),
+                    }
+                )
+                return 0
+            if args.action == "list":
+                _print_json([c.to_dict() for c in locker.list_compartments()])
+                return 0
+            if args.action == "inspect":
+                _print_json(locker.inspect(args.compartment).to_dict())
+                return 0
+            if args.action == "open":
+                _print_json(locker.open_door(args.compartment).to_dict())
+                return 0
+            if args.action == "close":
+                _print_json(locker.close_door(args.compartment).to_dict())
+                return 0
+            if args.action == "fault":
+                _print_json(locker.set_fault(args.compartment, args.type).to_dict())
+                return 0
+            if args.action == "clear-fault":
+                _print_json(locker.clear_fault(args.compartment).to_dict())
+                return 0
+            if args.action == "events":
+                _print_json(locker.events)
+                return 0
+        except KeyError as exc:
+            _print_json({"error": "COMPARTMENT_NOT_FOUND", "message": str(exc)})
+            return 1
 
     parser.print_help()
     return 2

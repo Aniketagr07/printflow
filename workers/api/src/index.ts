@@ -3,6 +3,7 @@ import { cors } from 'hono/cors';
 import { errorHandler } from './middleware/errorHandler';
 import { requestLogger } from './middleware/requestLogger';
 import { agentRoute } from './routes/agent';
+import { collectionRoute } from './routes/collection';
 import { healthRoute } from './routes/health';
 import { m3Route } from './routes/m3';
 import { uploadSessionsRoute } from './routes/uploadSessions';
@@ -86,6 +87,7 @@ export function createApp(): Hono<AppEnv> {
   app.route('/api/v1/upload-sessions', uploadSessionsRoute);
   app.route('/api/v1', m3Route);
   app.route('/api/v1', agentRoute);
+  app.route('/api/v1', collectionRoute);
 
   app.notFound((c) => {
     const body: ApiErrorResponse = {

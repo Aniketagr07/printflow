@@ -12,6 +12,12 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
+  confirmOrderCollection,
+  createCollectionSession,
+  getCollectionStatus,
+  unlockSimulatedLocker,
+} from '../api/collection';
+import {
   ApiError,
   deliverMockWebhook,
   getOrder,
@@ -29,6 +35,10 @@ export function OrderTrackingPage() {
   const queryClient = useQueryClient();
   const { shop, orderAccessToken, resetWorkflow } = usePrintFlow();
   const [simMessage, setSimMessage] = useState<string | null>(null);
+  // Single-use collection token held strictly in memory (NEVER localStorage/sessionStorage).
+  const [collectionToken, setCollectionToken] = useState<string | null>(null);
+  const [scannerInput, setScannerInput] = useState('');
+  const [scannerMessage, setScannerMessage] = useState<string | null>(null);
 
   const orderQuery = useQuery({
     queryKey: ['order', orderId],
@@ -76,8 +86,57 @@ export function OrderTrackingPage() {
     mutationFn: () => logoutOrderSession(orderId, orderAccessToken),
     onSuccess: () => {
       resetWorkflow();
+      setCollectionToken(null);
       queryClient.removeQueries({ queryKey: ['order', orderId] });
       setSimMessage('Order session signed out and access credential revoked.');
+    },
+  });
+
+  const isSimulatedReadyForCollection = Boolean(
+    orderQuery.data?.order.status === 'PAID' &&
+      orderQuery.data?.order.printJob?.status === 'COMPLETED' &&
+      orderQuery.data?.order.printJob?.spoolerJobId?.startsWith('sim_'),
+  );
+
+  const collectionQuery = useQuery({
+    queryKey: ['collection', orderId],
+    enabled: isSimulatedReadyForCollection,
+    queryFn: () => getCollectionStatus(orderId, orderAccessToken),
+    retry: false,
+  });
+
+  const createCollectionMutation = useMutation({
+    mutationFn: () => createCollectionSession(orderId, orderAccessToken),
+    onSuccess: (res) => {
+      if (res.collectionToken) {
+        setCollectionToken(res.collectionToken);
+        setScannerInput(res.collectionToken);
+      }
+      void queryClient.invalidateQueries({ queryKey: ['collection', orderId] });
+    },
+  });
+
+  const unlockMutation = useMutation({
+    mutationFn: () =>
+      unlockSimulatedLocker({
+        shopId: shop?.code ?? orderQuery.data!.order.shopId,
+        collectionToken: scannerInput.trim(),
+      }),
+    onSuccess: (res) => {
+      setScannerMessage(`Simulated unlock issued for ${res.compartmentId} (no physical lock energized).`);
+      void queryClient.invalidateQueries({ queryKey: ['collection', orderId] });
+    },
+    onError: (err) => {
+      setScannerMessage(err instanceof ApiError ? err.message : 'Unlock rejected.');
+    },
+  });
+
+  const confirmMutation = useMutation({
+    mutationFn: () => confirmOrderCollection(orderId, orderAccessToken),
+    onSuccess: () => {
+      setCollectionToken(null);
+      setScannerMessage('Collection explicitly confirmed. Compartment released.');
+      void queryClient.invalidateQueries({ queryKey: ['collection', orderId] });
     },
   });
 
@@ -171,8 +230,10 @@ export function OrderTrackingPage() {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-sm font-semibold text-slate-900">Print status</h2>
             {order.printJob ? (
-              <StatusBadge tone={mapPrintJobStatus(order.printJob.status).tone}>
-                {mapPrintJobStatus(order.printJob.status).label}
+              <StatusBadge
+                tone={mapPrintJobStatus(order.printJob.status, order.printJob.spoolerJobId).tone}
+              >
+                {mapPrintJobStatus(order.printJob.status, order.printJob.spoolerJobId).label}
               </StatusBadge>
             ) : (
               <StatusBadge tone="amber">Waiting for shop station</StatusBadge>
@@ -180,13 +241,110 @@ export function OrderTrackingPage() {
           </div>
           <p className="text-xs text-slate-600">
             {order.printJob
-              ? mapPrintJobStatus(order.printJob.status).description
+              ? mapPrintJobStatus(order.printJob.status, order.printJob.spoolerJobId).description
               : 'Payment is confirmed, and your order is waiting for an active shop station to receive the job.'}
           </p>
           {order.printJob?.spoolerJobId && (
             <p className="font-mono text-[11px] text-slate-500">
               Spooler ref: {order.printJob.spoolerJobId}
             </p>
+          )}
+        </Card>
+      )}
+
+      {/* M7.2 Smart Collection (Simulated Locker) */}
+      {isSimulatedReadyForCollection && (
+        <Card className="flex flex-col gap-3 border-indigo-200 bg-indigo-50/30 p-4 sm:p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-slate-900">
+              Smart Collection (Simulated Locker)
+            </h2>
+            <StatusBadge tone="indigo">
+              {collectionQuery.data?.collection.status ?? 'Eligible'}
+            </StatusBadge>
+          </div>
+          <p className="text-xs text-slate-600">
+            Simulation completed — no physical pages were printed and no physical lock will open.
+          </p>
+
+          {!collectionQuery.data?.collection ? (
+            <Button
+              className="min-h-[44px]"
+              disabled={createCollectionMutation.isPending}
+              onClick={() => createCollectionMutation.mutate()}
+            >
+              Get simulated collection pass
+            </Button>
+          ) : (
+            <div className="flex flex-col gap-3">
+              <dl className="grid grid-cols-2 gap-y-1.5 rounded-lg bg-white p-3 text-xs">
+                <dt className="text-slate-500">Compartment</dt>
+                <dd className="text-right font-semibold text-slate-900">
+                  {collectionQuery.data.collection.compartmentLabel}
+                </dd>
+                <dt className="text-slate-500">Door sensor</dt>
+                <dd className="text-right font-mono text-slate-800">
+                  {collectionQuery.data.collection.doorState}
+                </dd>
+                <dt className="text-slate-500">Token expires</dt>
+                <dd className="text-right text-slate-700">
+                  {new Date(collectionQuery.data.collection.expiresAt).toLocaleTimeString()}
+                </dd>
+              </dl>
+
+              {collectionToken && (
+                <div className="rounded-lg border border-dashed border-indigo-300 bg-white p-3 text-center">
+                  <p className="text-[11px] font-medium uppercase tracking-wide text-indigo-700">
+                    One-time simulated QR payload (in-memory only)
+                  </p>
+                  <p className="mt-1 break-all font-mono text-[11px] text-slate-900">
+                    {collectionToken}
+                  </p>
+                </div>
+              )}
+
+              {collectionQuery.data.collection.status === 'READY' && (
+                <div className="flex flex-col gap-2">
+                  <label className="text-[11px] font-medium text-slate-600" htmlFor="sim-scanner">
+                    Simulated scanner (manual token entry)
+                  </label>
+                  <input
+                    id="sim-scanner"
+                    type="text"
+                    value={scannerInput}
+                    onChange={(e) => setScannerInput(e.target.value)}
+                    placeholder="Paste pfcol_... token"
+                    className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs"
+                  />
+                  <Button
+                    variant="secondary"
+                    className="min-h-[44px]"
+                    disabled={!scannerInput.trim() || unlockMutation.isPending}
+                    onClick={() => unlockMutation.mutate()}
+                  >
+                    Simulate QR scan & unlock
+                  </Button>
+                </div>
+              )}
+
+              {['UNLOCKED', 'DOOR_OPEN', 'DOOR_CLOSED'].includes(
+                collectionQuery.data.collection.status,
+              ) && (
+                <Button
+                  className="min-h-[44px]"
+                  disabled={confirmMutation.isPending}
+                  onClick={() => confirmMutation.mutate()}
+                >
+                  Confirm collection complete
+                </Button>
+              )}
+
+              {scannerMessage && (
+                <p role="status" className="text-xs text-indigo-900">
+                  {scannerMessage}
+                </p>
+              )}
+            </div>
           )}
         </Card>
       )}

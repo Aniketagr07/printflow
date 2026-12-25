@@ -143,7 +143,19 @@ export function mapOrderStatus(status: OrderStatus): MappedStatus {
   );
 }
 
-export function mapPrintJobStatus(status: PrintJobStatus): MappedStatus {
+export function mapPrintJobStatus(
+  status: PrintJobStatus,
+  spoolerJobId?: string | null,
+): MappedStatus {
+  const isSimulated = Boolean(spoolerJobId && spoolerJobId.startsWith('sim_'));
+  if (status === 'COMPLETED' && isSimulated) {
+    return {
+      label: 'Simulation completed',
+      description: 'Simulation completed — no physical pages were printed.',
+      tone: 'indigo',
+      isTerminal: true,
+    };
+  }
   return (
     PRINT_JOB_STATUS_MAP[status] ?? {
       label: status,

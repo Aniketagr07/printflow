@@ -33,6 +33,13 @@ export function generateOrderAccessToken(): string {
   return `pford_${bytesToBase64Url(bytes)}`;
 }
 
+/** Generate a CSPRNG single-use smart collection token (256-bit entropy; never log or store raw). */
+export function generateCollectionToken(): string {
+  const bytes = new Uint8Array(TOKEN_BYTE_LENGTH);
+  crypto.getRandomValues(bytes);
+  return `pfcol_${bytesToBase64Url(bytes)}`;
+}
+
 /** Generate an opaque prefixed identifier using Web Crypto UUIDv4. */
 export function generateId(prefix: string): string {
   return `${prefix}_${crypto.randomUUID().replace(/-/g, '')}`;

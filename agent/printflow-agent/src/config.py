@@ -75,6 +75,25 @@ class AgentSettings(BaseSettings):
         default=None,
         description="Optional explicit default printer override for this station.",
     )
+    printer_mode: Literal["SIMULATED", "WINDOWS"] = Field(
+        default="SIMULATED",
+        description="Spooler backend mode: SIMULATED (default safe) or WINDOWS (explicit opt-in).",
+    )
+    simulator_state_path: str = Field(
+        default="data/simulator_state.json",
+        min_length=1,
+        description="Persistent local state file for M7.1 virtual printers and simulated job history.",
+    )
+    simulator_speed_multiplier: float = Field(
+        default=100.0,
+        ge=0.0,
+        description="Speed multiplier for simulated page printing (0 = instant deterministic).",
+    )
+    locker_state_path: str = Field(
+        default="data/locker_state.json",
+        min_length=1,
+        description="Persistent local state file for M7.2 virtual locker simulator.",
+    )
 
     @field_validator("api_base_url")
     @classmethod
