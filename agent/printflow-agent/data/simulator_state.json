@@ -1,0 +1,84 @@
+{
+  "printers": [
+    {
+      "printer_id": "vprt_bw_laser_a",
+      "name": "Printer A \u2014 B&W Laser (Simulated)",
+      "supported_paper_sizes": [
+        "A4"
+      ],
+      "supports_color": false,
+      "supports_duplex": true,
+      "status": "ONLINE",
+      "is_default": true,
+      "paused": false,
+      "low_toner": false,
+      "speed_pages_per_second": 1.0,
+      "queue_capacity": 10,
+      "fault": "NONE",
+      "is_available": true,
+      "last_seen_at": "2026-12-25T00:57:14.901053+00:00"
+    },
+    {
+      "printer_id": "vprt_color_inkjet_b",
+      "name": "Printer B \u2014 Colour Inkjet (Simulated)",
+      "supported_paper_sizes": [
+        "A4"
+      ],
+      "supports_color": true,
+      "supports_duplex": false,
+      "status": "ONLINE",
+      "is_default": false,
+      "paused": false,
+      "low_toner": false,
+      "speed_pages_per_second": 0.5,
+      "queue_capacity": 8,
+      "fault": "NONE",
+      "is_available": true,
+      "last_seen_at": "2026-12-25T00:57:14.901053+00:00"
+    },
+    {
+      "printer_id": "vprt_bw_basic_c",
+      "name": "Printer C \u2014 B&W Basic (Simulated)",
+      "supported_paper_sizes": [
+        "A4"
+      ],
+      "supports_color": false,
+      "supports_duplex": false,
+      "status": "ONLINE",
+      "is_default": false,
+      "paused": false,
+      "low_toner": false,
+      "speed_pages_per_second": 0.8,
+      "queue_capacity": 6,
+      "fault": "NONE",
+      "is_available": true,
+      "last_seen_at": "2026-12-25T00:57:14.901053+00:00"
+    }
+  ],
+  "jobs": [
+    {
+      "spooler_job_id": "sim_6a83debf16ad",
+      "job_id": "job_18b16ed6e4434654",
+      "printer_id": "vprt_bw_laser_a",
+      "printer_name": "Printer A \u2014 B&W Laser (Simulated)",
+      "document_name": "printflow_pjob_3085cced6d3d481d933b6984abcfcc52.pdf",
+      "document_sha256": "8090ce7ccbe3fba5827da4c2d082e98949bdb2b8db4d703a06973042081d78a8",
+      "page_count": 3,
+      "settings": {
+        "copies": 2,
+        "color": false,
+        "duplex": false,
+        "paper_size": "A4"
+      },
+      "state": "COMPLETED",
+      "completion_mode": "SIMULATED",
+      "pages_printed": 6,
+      "started_at": "2026-12-25T01:42:22.663801+00:00",
+      "completed_at": "2026-12-25T01:42:22.729561+00:00",
+      "fault": null,
+      "error_code": null,
+      "error_message": null,
+      "notes": "Simulation completed \u2014 no physical pages were printed. (completion_mode=SIMULATED)"
+    }
+  ]
+}

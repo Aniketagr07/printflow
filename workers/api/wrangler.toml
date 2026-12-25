@@ -66,7 +66,7 @@ name = "printflow-staging"
 ENVIRONMENT = "staging"
 API_VERSION = "v1"
 APP_NAME = "PrintFlow API (Staging)"
-CORS_ALLOWED_ORIGINS = "https://PLACEHOLDER-STAGING-ORIGIN.workers.dev"
+CORS_ALLOWED_ORIGINS = "https://printflow-staging.aniket-agr2007.workers.dev"
 MAX_UPLOAD_SIZE_BYTES = "5242880"
 UPLOAD_SESSION_TTL_SECONDS = "900"
 DOCUMENT_RETENTION_HOURS = "24"
@@ -81,13 +81,13 @@ LEASE_TTL_SECONDS = "120"
 
 [[env.staging.d1_databases]]
 binding = "DB"
-database_name = "printflow-staging"
-database_id = "REPLACE_WITH_STAGING_D1_DATABASE_ID"
+database_name = "printflow-staging-db"
+database_id = "620cec87-b042-4844-b603-de2c2fdbb7e1"
 migrations_dir = "migrations"
 
 [[env.staging.kv_namespaces]]
 binding = "DOCUMENTS_KV"
-id = "REPLACE_WITH_STAGING_KV_NAMESPACE_ID"
+id = "5bda855fdb154d4aa785660c15b2950d"
 
 # ---------------------------------------------------------------------------
 # PRODUCTION ENVIRONMENT — PLACEHOLDERS ONLY (future milestone, NOT approved)

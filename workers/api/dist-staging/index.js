@@ -22473,6 +22473,12 @@ function generateOrderAccessToken() {
   return `pford_${bytesToBase64Url(bytes)}`;
 }
 __name(generateOrderAccessToken, "generateOrderAccessToken");
+function generateCollectionToken() {
+  const bytes = new Uint8Array(TOKEN_BYTE_LENGTH);
+  crypto.getRandomValues(bytes);
+  return `pfcol_${bytesToBase64Url(bytes)}`;
+}
+__name(generateCollectionToken, "generateCollectionToken");
 function generateId(prefix) {
   return `${prefix}_${crypto.randomUUID().replace(/-/g, "")}`;
 }
@@ -22518,6 +22524,423 @@ function sanitizeDisplayName(rawName) {
   return cleaned.slice(0, 200);
 }
 __name(sanitizeDisplayName, "sanitizeDisplayName");
+
+// src/database/collectionRepository.ts
+var CollectionRepository = class {
+  constructor(db) {
+    this.db = db;
+  }
+  static {
+    __name(this, "CollectionRepository");
+  }
+  async listCompartments(shopId) {
+    if (shopId) {
+      const res2 = await this.db.prepare(`SELECT * FROM locker_compartments WHERE shop_id = ? ORDER BY id ASC`).bind(shopId).all();
+      return res2.results ?? [];
+    }
+    const res = await this.db.prepare(`SELECT * FROM locker_compartments ORDER BY shop_id ASC, id ASC`).all();
+    return res.results ?? [];
+  }
+  async getCompartment(compartmentId) {
+    const row = await this.db.prepare(`SELECT * FROM locker_compartments WHERE id = ? LIMIT 1`).bind(compartmentId).first();
+    return row ?? null;
+  }
+  async allocateCompartmentAtomic(shopId, orderId, nowIso) {
+    const candidates = await this.db.prepare(
+      `SELECT id FROM locker_compartments
+         WHERE shop_id = ? AND status = 'AVAILABLE' AND assigned_order_id IS NULL
+         ORDER BY id ASC
+         LIMIT 6`
+    ).bind(shopId).all();
+    for (const candidate of candidates.results ?? []) {
+      const res = await this.db.prepare(
+        `UPDATE locker_compartments
+           SET status = 'OCCUPIED',
+               assigned_order_id = ?,
+               assigned_at = ?,
+               last_activity_at = ?
+           WHERE id = ? AND shop_id = ? AND status = 'AVAILABLE' AND assigned_order_id IS NULL`
+      ).bind(orderId, nowIso, nowIso, candidate.id, shopId).run();
+      if ((res.meta?.changes ?? 0) === 1) {
+        return this.getCompartment(candidate.id);
+      }
+    }
+    return null;
+  }
+  async releaseCompartment(compartmentId, nowIso) {
+    await this.db.prepare(
+      `UPDATE locker_compartments
+         SET status = 'AVAILABLE',
+             door_state = 'DOOR_CLOSED',
+             assigned_order_id = NULL,
+             assigned_at = NULL,
+             last_activity_at = ?
+         WHERE id = ? AND status NOT IN ('FAULT', 'OUT_OF_SERVICE')`
+    ).bind(nowIso, compartmentId).run();
+  }
+  async createCollectionSession(input2) {
+    await this.db.prepare(
+      `INSERT INTO collection_sessions (
+          id, order_id, shop_id, print_job_id, compartment_id,
+          completion_mode, token_hash, status, expires_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'SIMULATED', ?, 'READY', ?, ?, ?)`
+    ).bind(
+      input2.id,
+      input2.orderId,
+      input2.shopId,
+      input2.printJobId,
+      input2.compartmentId,
+      input2.tokenHash,
+      input2.expiresAt,
+      input2.nowIso,
+      input2.nowIso
+    ).run();
+    const row = await this.getByOrderId(input2.orderId);
+    if (!row) throw new Error("Failed to load created collection session.");
+    return row;
+  }
+  async getByOrderId(orderId) {
+    const row = await this.db.prepare(`SELECT * FROM collection_sessions WHERE order_id = ? LIMIT 1`).bind(orderId).first();
+    return row ?? null;
+  }
+  async getByTokenHash(tokenHash) {
+    const row = await this.db.prepare(`SELECT * FROM collection_sessions WHERE token_hash = ? LIMIT 1`).bind(tokenHash).first();
+    return row ?? null;
+  }
+  async consumeTokenAndUnlockAtomic(sessionId, compartmentId, nowIso) {
+    const consumeRes = await this.db.prepare(
+      `UPDATE collection_sessions
+         SET status = 'UNLOCKED',
+             token_consumed_at = ?,
+             unlocked_at = ?,
+             updated_at = ?
+         WHERE id = ?
+           AND status = 'READY'
+           AND token_consumed_at IS NULL
+           AND revoked_at IS NULL
+           AND expires_at > ?`
+    ).bind(nowIso, nowIso, nowIso, sessionId, nowIso).run();
+    if ((consumeRes.meta?.changes ?? 0) !== 1) return false;
+    const unlockRes = await this.db.prepare(
+      `UPDATE locker_compartments
+         SET status = 'UNLOCKED', last_activity_at = ?
+         WHERE id = ? AND status IN ('OCCUPIED', 'RESERVED')`
+    ).bind(nowIso, compartmentId).run();
+    if ((unlockRes.meta?.changes ?? 0) !== 1) {
+      await this.db.prepare(
+        `UPDATE collection_sessions
+           SET status = 'UNLOCK_UNCERTAIN', updated_at = ?
+           WHERE id = ?`
+      ).bind(nowIso, sessionId).run();
+      return false;
+    }
+    return true;
+  }
+  async recordDoorEvent(input2) {
+    const comp = await this.getCompartment(input2.compartmentId);
+    if (!comp) return null;
+    const nextDoorState = input2.eventType === "OPEN" ? "DOOR_OPEN" : input2.eventType === "CLOSE" ? "DOOR_CLOSED" : input2.eventType === "SENSOR_FAULT" ? "SENSOR_FAULT" : comp.door_state;
+    await this.db.prepare(
+      `UPDATE locker_compartments
+         SET door_state = ?,
+             status = CASE WHEN ? = 'SENSOR_FAULT' THEN 'FAULT' ELSE status END,
+             last_activity_at = ?
+         WHERE id = ?`
+    ).bind(nextDoorState, input2.eventType, input2.nowIso, comp.id).run();
+    let sessionId = null;
+    if (comp.assigned_order_id) {
+      const sess = await this.getByOrderId(comp.assigned_order_id);
+      if (sess) {
+        sessionId = sess.id;
+        if (input2.eventType === "OPEN") {
+          await this.db.prepare(
+            `UPDATE collection_sessions
+               SET status = 'DOOR_OPEN', door_opened_at = COALESCE(door_opened_at, ?), updated_at = ?
+               WHERE id = ? AND status IN ('UNLOCKED', 'DOOR_CLOSED')`
+          ).bind(input2.nowIso, input2.nowIso, sess.id).run();
+        } else if (input2.eventType === "CLOSE") {
+          await this.db.prepare(
+            `UPDATE collection_sessions
+               SET status = 'DOOR_CLOSED', door_closed_at = COALESCE(door_closed_at, ?), updated_at = ?
+               WHERE id = ? AND status IN ('UNLOCKED', 'DOOR_OPEN')`
+          ).bind(input2.nowIso, input2.nowIso, sess.id).run();
+        }
+      }
+    }
+    await this.appendEvent({
+      compartmentId: comp.id,
+      shopId: comp.shop_id,
+      orderId: comp.assigned_order_id,
+      collectionSessionId: sessionId,
+      eventType: `DOOR_${input2.eventType}`,
+      actorType: input2.actorType ?? "SIMULATOR",
+      actorId: input2.actorId ?? null,
+      nowIso: input2.nowIso
+    });
+    return this.getCompartment(comp.id);
+  }
+  async confirmCollection(orderId, nowIso) {
+    const sess = await this.getByOrderId(orderId);
+    if (!sess) return null;
+    if (sess.status === "COLLECTED") {
+      return { session: sess, alreadyCollected: true };
+    }
+    if (!["UNLOCKED", "DOOR_OPEN", "DOOR_CLOSED"].includes(sess.status)) {
+      return null;
+    }
+    await this.db.prepare(
+      `UPDATE collection_sessions
+         SET status = 'COLLECTED', collected_at = ?, updated_at = ?
+         WHERE id = ?`
+    ).bind(nowIso, nowIso, sess.id).run();
+    await this.releaseCompartment(sess.compartment_id, nowIso);
+    await this.appendEvent({
+      compartmentId: sess.compartment_id,
+      shopId: sess.shop_id,
+      orderId: sess.order_id,
+      collectionSessionId: sess.id,
+      eventType: "COLLECTION_CONFIRMED",
+      actorType: "STUDENT",
+      nowIso
+    });
+    const updated = await this.getByOrderId(orderId);
+    return updated ? { session: updated, alreadyCollected: false } : null;
+  }
+  async revokeToken(orderId, nowIso) {
+    const res = await this.db.prepare(
+      `UPDATE collection_sessions
+         SET status = 'REVOKED', revoked_at = ?, updated_at = ?
+         WHERE order_id = ? AND status = 'READY' AND revoked_at IS NULL`
+    ).bind(nowIso, nowIso, orderId).run();
+    return (res.meta?.changes ?? 0) === 1;
+  }
+  /**
+   * Atomically rotate an unconsumed READY collection token (invalidates prior token).
+   * Keeps the exact same compartment assignment. Refuses consumed/uncertain/collected sessions.
+   */
+  async reissueTokenAtomic(input2) {
+    const existing = await this.getByOrderId(input2.orderId);
+    if (!existing || existing.shop_id !== input2.shopId) return null;
+    if (existing.status !== "READY" || existing.token_consumed_at !== null || existing.revoked_at !== null) {
+      return null;
+    }
+    const comp = await this.getCompartment(existing.compartment_id);
+    if (!comp || comp.status === "FAULT" || comp.status === "OUT_OF_SERVICE") {
+      return null;
+    }
+    const res = await this.db.prepare(
+      `UPDATE collection_sessions
+         SET token_hash = ?,
+             expires_at = ?,
+             updated_at = ?
+         WHERE id = ?
+           AND shop_id = ?
+           AND status = 'READY'
+           AND token_consumed_at IS NULL
+           AND revoked_at IS NULL
+           AND token_hash = ?`
+    ).bind(
+      input2.newTokenHash,
+      input2.newExpiresAt,
+      input2.nowIso,
+      existing.id,
+      input2.shopId,
+      existing.token_hash
+    ).run();
+    if ((res.meta?.changes ?? 0) !== 1) return null;
+    return this.getByOrderId(input2.orderId);
+  }
+  async setCompartmentFault(compartmentId, isFault, nowIso) {
+    const comp = await this.getCompartment(compartmentId);
+    if (!comp) return null;
+    const nextStatus = isFault ? "FAULT" : comp.assigned_order_id ? "OCCUPIED" : "AVAILABLE";
+    const nextDoor = isFault ? comp.door_state : "DOOR_CLOSED";
+    await this.db.prepare(
+      `UPDATE locker_compartments
+         SET status = ?, door_state = ?, last_activity_at = ?
+         WHERE id = ?`
+    ).bind(nextStatus, nextDoor, nowIso, compartmentId).run();
+    await this.appendEvent({
+      compartmentId,
+      shopId: comp.shop_id,
+      orderId: comp.assigned_order_id,
+      eventType: isFault ? "FAULT_SET" : "FAULT_CLEARED",
+      actorType: "OPERATOR",
+      nowIso
+    });
+    return this.getCompartment(compartmentId);
+  }
+  async appendEvent(input2) {
+    await this.db.prepare(
+      `INSERT INTO locker_events (
+          id, compartment_id, shop_id, order_id, collection_session_id,
+          event_type, actor_type, actor_id, metadata_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(
+      generateId("levt"),
+      input2.compartmentId,
+      input2.shopId,
+      input2.orderId ?? null,
+      input2.collectionSessionId ?? null,
+      input2.eventType,
+      input2.actorType,
+      input2.actorId ?? null,
+      input2.metadata ? JSON.stringify(input2.metadata) : null,
+      input2.nowIso
+    ).run();
+  }
+  async listEvents(limit = 50, compartmentId) {
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    if (compartmentId) {
+      const res2 = await this.db.prepare(
+        `SELECT * FROM locker_events WHERE compartment_id = ?
+           ORDER BY created_at DESC LIMIT ?`
+      ).bind(compartmentId, safeLimit).all();
+      return res2.results ?? [];
+    }
+    const res = await this.db.prepare(`SELECT * FROM locker_events ORDER BY created_at DESC LIMIT ?`).bind(safeLimit).all();
+    return res.results ?? [];
+  }
+};
+
+// src/database/lockerCommandRepository.ts
+var LockerCommandRepository = class {
+  constructor(db) {
+    this.db = db;
+  }
+  static {
+    __name(this, "LockerCommandRepository");
+  }
+  async enqueueCommand(input2) {
+    await this.db.prepare(
+      `INSERT OR IGNORE INTO locker_commands (
+          id, shop_id, locker_bank_id, compartment_id, order_id, collection_session_id,
+          command_type, idempotency_key, status, attempt_count, expires_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', 0, ?, ?, ?)`
+    ).bind(
+      input2.id,
+      input2.shopId,
+      input2.lockerBankId,
+      input2.compartmentId,
+      input2.orderId ?? null,
+      input2.collectionSessionId ?? null,
+      input2.commandType,
+      input2.idempotencyKey,
+      input2.expiresAt,
+      input2.nowIso,
+      input2.nowIso
+    ).run();
+    const row = await this.db.prepare(`SELECT * FROM locker_commands WHERE idempotency_key = ? LIMIT 1`).bind(input2.idempotencyKey).first();
+    if (!row) throw new Error("Failed to load enqueued locker command.");
+    return row;
+  }
+  async getById(commandId) {
+    const row = await this.db.prepare(`SELECT * FROM locker_commands WHERE id = ? LIMIT 1`).bind(commandId).first();
+    return row ?? null;
+  }
+  /**
+   * Quarantine expired in-flight leases as UNKNOWN (never auto-replay ambiguous UNLOCK!).
+   * Also expire queued commands past their `expires_at`.
+   */
+  async expireStaleCommands(nowIso) {
+    await this.db.prepare(
+      `UPDATE locker_commands
+         SET status = 'UNKNOWN',
+             lease_token_hash = NULL,
+             lease_expires_at = NULL,
+             result_code = COALESCE(result_code, 'LEASE_EXPIRED_UNCERTAIN'),
+             result_message = COALESCE(result_message, 'Lease expired before confirmation; never auto-replayed.'),
+             updated_at = ?
+         WHERE status IN ('LEASED', 'ACKNOWLEDGED', 'EXECUTING')
+           AND lease_expires_at IS NOT NULL
+           AND lease_expires_at <= ?`
+    ).bind(nowIso, nowIso).run();
+    await this.db.prepare(
+      `UPDATE locker_commands
+         SET status = 'EXPIRED', updated_at = ?
+         WHERE status = 'QUEUED' AND expires_at <= ?`
+    ).bind(nowIso, nowIso).run();
+  }
+  async leaseNextCommand(input2) {
+    const candidate = await this.db.prepare(
+      `SELECT id FROM locker_commands
+         WHERE shop_id = ? AND status = 'QUEUED' AND expires_at > ?
+         ORDER BY created_at ASC
+         LIMIT 1`
+    ).bind(input2.shopId, input2.nowIso).first();
+    if (!candidate) return null;
+    const res = await this.db.prepare(
+      `UPDATE locker_commands
+         SET status = 'LEASED',
+             claimed_by_station_id = ?,
+             lease_token_hash = ?,
+             lease_expires_at = ?,
+             attempt_count = attempt_count + 1,
+             updated_at = ?
+         WHERE id = ? AND shop_id = ? AND status = 'QUEUED'`
+    ).bind(
+      input2.stationId,
+      input2.leaseTokenHash,
+      input2.leaseExpiresAt,
+      input2.nowIso,
+      candidate.id,
+      input2.shopId
+    ).run();
+    if ((res.meta?.changes ?? 0) !== 1) return null;
+    return this.getById(candidate.id);
+  }
+  async acknowledgeCommand(commandId, stationId, nowIso) {
+    const res = await this.db.prepare(
+      `UPDATE locker_commands
+         SET status = 'ACKNOWLEDGED', updated_at = ?
+         WHERE id = ? AND claimed_by_station_id = ? AND status = 'LEASED'`
+    ).bind(nowIso, commandId, stationId).run();
+    return (res.meta?.changes ?? 0) === 1;
+  }
+  async completeCommand(input2) {
+    const res = await this.db.prepare(
+      `UPDATE locker_commands
+         SET status = 'COMPLETED',
+             lease_token_hash = NULL,
+             lease_expires_at = NULL,
+             result_code = ?,
+             result_message = ?,
+             completed_at = ?,
+             updated_at = ?
+         WHERE id = ? AND claimed_by_station_id = ?
+           AND status IN ('LEASED', 'ACKNOWLEDGED', 'EXECUTING')`
+    ).bind(
+      input2.resultCode ?? "SIMULATED_OK",
+      input2.resultMessage ?? "Simulated locker command completed.",
+      input2.nowIso,
+      input2.nowIso,
+      input2.commandId,
+      input2.stationId
+    ).run();
+    return (res.meta?.changes ?? 0) === 1;
+  }
+  async failCommand(input2) {
+    const res = await this.db.prepare(
+      `UPDATE locker_commands
+         SET status = ?,
+             lease_token_hash = NULL,
+             lease_expires_at = NULL,
+             result_code = ?,
+             result_message = ?,
+             updated_at = ?
+         WHERE id = ? AND claimed_by_station_id = ?
+           AND status IN ('LEASED', 'ACKNOWLEDGED', 'EXECUTING')`
+    ).bind(
+      input2.targetStatus,
+      input2.resultCode,
+      input2.resultMessage,
+      input2.nowIso,
+      input2.commandId,
+      input2.stationId
+    ).run();
+    return (res.meta?.changes ?? 0) === 1;
+  }
+};
 
 // src/database/m3Repository.ts
 var M3Repository = class {
@@ -25012,6 +25435,738 @@ agentRoute.get("/admin/jobs/:jobId/events", async (c) => {
   const events = await m4Repo.getJobEvents(job.id);
   return c.json({ job: serializeJob(job), events, requestId: c.get("requestId") });
 });
+agentRoute.post("/agent/lockers/poll", async (c) => {
+  const rawBytes = new Uint8Array(await c.req.arrayBuffer());
+  const auth = await authenticateAgentRequest(c, rawBytes);
+  if ("response" in auth) return auth.response;
+  const cmdRepo = new LockerCommandRepository(c.env.DB);
+  const now = /* @__PURE__ */ new Date();
+  const nowIso = now.toISOString();
+  await cmdRepo.expireStaleCommands(nowIso);
+  const leaseTtl = Math.max(
+    30,
+    Number.parseInt(c.env.LEASE_TTL_SECONDS ?? "", 10) || DEFAULT_LEASE_TTL_SECONDS
+  );
+  const leaseToken = generateLeaseToken();
+  const leaseTokenHash = await sha256HexText(leaseToken);
+  const leaseExpiresAt = new Date(now.getTime() + leaseTtl * 1e3).toISOString();
+  const cmd = await cmdRepo.leaseNextCommand({
+    shopId: auth.station.shop_id,
+    stationId: auth.station.id,
+    leaseTokenHash,
+    leaseExpiresAt,
+    nowIso
+  });
+  if (!cmd) {
+    return c.json({ command: null, requestId: c.get("requestId") });
+  }
+  return c.json({
+    command: {
+      commandId: cmd.id,
+      shopId: cmd.shop_id,
+      lockerBankId: cmd.locker_bank_id,
+      compartmentId: cmd.compartment_id,
+      orderId: cmd.order_id,
+      collectionSessionId: cmd.collection_session_id,
+      commandType: cmd.command_type,
+      status: cmd.status,
+      attemptCount: cmd.attempt_count,
+      leaseExpiresAt: cmd.lease_expires_at,
+      expiresAt: cmd.expires_at
+    },
+    leaseToken,
+    requestId: c.get("requestId")
+  });
+});
+agentRoute.post("/agent/lockers/commands/:commandId/acknowledge", async (c) => {
+  const rawBytes = new Uint8Array(await c.req.arrayBuffer());
+  const auth = await authenticateAgentRequest(c, rawBytes);
+  if ("response" in auth) return auth.response;
+  const cmdRepo = new LockerCommandRepository(c.env.DB);
+  const cmd = await cmdRepo.getById(c.req.param("commandId"));
+  if (!cmd) return errorJson(c, 404, "COMMAND_NOT_FOUND", "Locker command not found.");
+  if (cmd.shop_id !== auth.station.shop_id || cmd.claimed_by_station_id !== auth.station.id) {
+    return errorJson(c, 403, "COMMAND_LEASE_DENIED", "Command not owned by this station.");
+  }
+  const ok = await cmdRepo.acknowledgeCommand(cmd.id, auth.station.id, (/* @__PURE__ */ new Date()).toISOString());
+  if (!ok) return errorJson(c, 409, "INVALID_STATE", `Command cannot be acknowledged from '${cmd.status}'.`);
+  return c.json({ commandId: cmd.id, status: "ACKNOWLEDGED", requestId: c.get("requestId") });
+});
+agentRoute.post("/agent/lockers/commands/:commandId/complete", async (c) => {
+  const rawBytes = new Uint8Array(await c.req.arrayBuffer());
+  const auth = await authenticateAgentRequest(c, rawBytes);
+  if ("response" in auth) return auth.response;
+  const cmdRepo = new LockerCommandRepository(c.env.DB);
+  const colRepo = new CollectionRepository(c.env.DB);
+  const cmd = await cmdRepo.getById(c.req.param("commandId"));
+  if (!cmd) return errorJson(c, 404, "COMMAND_NOT_FOUND", "Locker command not found.");
+  if (cmd.shop_id !== auth.station.shop_id || cmd.claimed_by_station_id !== auth.station.id) {
+    return errorJson(c, 403, "COMMAND_LEASE_DENIED", "Command not owned by this station.");
+  }
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const ok = await cmdRepo.completeCommand({ commandId: cmd.id, stationId: auth.station.id, nowIso });
+  if (!ok) return errorJson(c, 409, "INVALID_STATE", `Command cannot be completed from '${cmd.status}'.`);
+  await colRepo.appendEvent({
+    compartmentId: cmd.compartment_id,
+    shopId: cmd.shop_id,
+    orderId: cmd.order_id,
+    collectionSessionId: cmd.collection_session_id,
+    eventType: `AGENT_${cmd.command_type}_COMPLETED`,
+    actorType: "SIMULATOR",
+    actorId: auth.station.id,
+    nowIso
+  });
+  return c.json({ commandId: cmd.id, status: "COMPLETED", requestId: c.get("requestId") });
+});
+agentRoute.post("/agent/lockers/commands/:commandId/fail", async (c) => {
+  const rawBytes = new Uint8Array(await c.req.arrayBuffer());
+  const auth = await authenticateAgentRequest(c, rawBytes);
+  if ("response" in auth) return auth.response;
+  let body = {};
+  try {
+    body = JSON.parse(new TextDecoder().decode(rawBytes));
+  } catch {
+    body = {};
+  }
+  const parsed = external_exports.object({
+    status: external_exports.enum(["FAILED", "UNKNOWN", "RECONCILIATION_REQUIRED"]).default("UNKNOWN"),
+    errorCode: external_exports.string().trim().min(1).max(64).default("LOCKER_ERROR"),
+    errorMessage: external_exports.string().trim().min(1).max(500).default("Simulated locker command failed.")
+  }).safeParse(body);
+  if (!parsed.success) return errorJson(c, 400, "VALIDATION_ERROR", "Invalid fail payload.");
+  const cmdRepo = new LockerCommandRepository(c.env.DB);
+  const cmd = await cmdRepo.getById(c.req.param("commandId"));
+  if (!cmd) return errorJson(c, 404, "COMMAND_NOT_FOUND", "Locker command not found.");
+  if (cmd.shop_id !== auth.station.shop_id || cmd.claimed_by_station_id !== auth.station.id) {
+    return errorJson(c, 403, "COMMAND_LEASE_DENIED", "Command not owned by this station.");
+  }
+  const ok = await cmdRepo.failCommand({
+    commandId: cmd.id,
+    stationId: auth.station.id,
+    targetStatus: parsed.data.status,
+    resultCode: parsed.data.errorCode,
+    resultMessage: parsed.data.errorMessage,
+    nowIso: (/* @__PURE__ */ new Date()).toISOString()
+  });
+  if (!ok) return errorJson(c, 409, "INVALID_STATE", `Command cannot fail from '${cmd.status}'.`);
+  return c.json({ commandId: cmd.id, status: parsed.data.status, requestId: c.get("requestId") });
+});
+agentRoute.post("/agent/lockers/door-event", async (c) => {
+  const rawBytes = new Uint8Array(await c.req.arrayBuffer());
+  const auth = await authenticateAgentRequest(c, rawBytes);
+  if ("response" in auth) return auth.response;
+  let body;
+  try {
+    body = JSON.parse(new TextDecoder().decode(rawBytes));
+  } catch {
+    return errorJson(c, 400, "INVALID_JSON", "Request body must be valid JSON.");
+  }
+  const parsed = external_exports.object({
+    compartmentId: external_exports.string().trim().min(2).max(64),
+    eventType: external_exports.enum(["OPEN", "CLOSE", "TIMEOUT", "SENSOR_FAULT"])
+  }).safeParse(body);
+  if (!parsed.success) return errorJson(c, 400, "VALIDATION_ERROR", "Invalid door event payload.");
+  const colRepo = new CollectionRepository(c.env.DB);
+  const comp = await colRepo.getCompartment(parsed.data.compartmentId);
+  if (!comp) return errorJson(c, 404, "COMPARTMENT_NOT_FOUND", "Compartment not found.");
+  if (comp.shop_id !== auth.station.shop_id) {
+    return errorJson(c, 403, "SHOP_MISMATCH", "Compartment belongs to another shop.");
+  }
+  const updated = await colRepo.recordDoorEvent({
+    compartmentId: comp.id,
+    eventType: parsed.data.eventType,
+    nowIso: (/* @__PURE__ */ new Date()).toISOString(),
+    actorType: "SIMULATOR",
+    actorId: auth.station.id
+  });
+  return c.json({ compartment: updated, requestId: c.get("requestId") });
+});
+
+// src/security/orderCookie.ts
+var ORDER_ACCESS_COOKIE_NAME = "pf_order_access";
+var DEFAULT_ALLOWED_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"];
+function buildOrderCookiePath(orderId) {
+  return `/api/v1/orders/${encodeURIComponent(orderId)}`;
+}
+__name(buildOrderCookiePath, "buildOrderCookiePath");
+function shouldUseSecureCookie(environment, requestUrl) {
+  const env = environment?.trim().toLowerCase();
+  if (env === "production" || env === "staging") return true;
+  return Boolean(requestUrl && requestUrl.startsWith("https://"));
+}
+__name(shouldUseSecureCookie, "shouldUseSecureCookie");
+function buildSetOrderAccessCookieHeader(orderId, rawToken, maxAgeSeconds, secure) {
+  const path = buildOrderCookiePath(orderId);
+  const maxAge = Math.max(0, Math.floor(maxAgeSeconds));
+  const secureFlag = secure ? "; Secure" : "";
+  return `${ORDER_ACCESS_COOKIE_NAME}=${rawToken}; Path=${path}; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secureFlag}`;
+}
+__name(buildSetOrderAccessCookieHeader, "buildSetOrderAccessCookieHeader");
+function buildClearOrderAccessCookieHeader(orderId, secure) {
+  const path = buildOrderCookiePath(orderId);
+  const secureFlag = secure ? "; Secure" : "";
+  return `${ORDER_ACCESS_COOKIE_NAME}=; Path=${path}; HttpOnly; SameSite=Lax; Max-Age=0${secureFlag}`;
+}
+__name(buildClearOrderAccessCookieHeader, "buildClearOrderAccessCookieHeader");
+function extractCookieValue(cookieHeader, name) {
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(";")) {
+    const eqIndex = part.indexOf("=");
+    if (eqIndex === -1) continue;
+    const cookieName = part.slice(0, eqIndex).trim();
+    if (cookieName !== name) continue;
+    const cookieValue = part.slice(eqIndex + 1).trim();
+    return cookieValue || null;
+  }
+  return null;
+}
+__name(extractCookieValue, "extractCookieValue");
+function parseAllowedOrigins(rawAllowedOrigins) {
+  if (!rawAllowedOrigins) return DEFAULT_ALLOWED_ORIGINS;
+  const parsed = rawAllowedOrigins.split(",").map((origin) => origin.trim()).filter(Boolean);
+  return parsed.length > 0 ? parsed : DEFAULT_ALLOWED_ORIGINS;
+}
+__name(parseAllowedOrigins, "parseAllowedOrigins");
+function isAllowedOrigin(origin, rawAllowedOrigins) {
+  const normalized = origin?.trim();
+  if (!normalized) return false;
+  return parseAllowedOrigins(rawAllowedOrigins).includes(normalized);
+}
+__name(isAllowedOrigin, "isAllowedOrigin");
+
+// src/routes/collection.ts
+var DEFAULT_COLLECTION_TTL_SECONDS = 3600;
+var unlockSchema = external_exports.object({
+  shopId: external_exports.string().trim().min(2).max(64),
+  collectionToken: external_exports.string().trim().min(8).max(200),
+  compartmentId: external_exports.string().trim().min(2).max(64).optional()
+});
+var doorEventSchema = external_exports.object({
+  compartmentId: external_exports.string().trim().min(2).max(64),
+  eventType: external_exports.enum(["OPEN", "CLOSE", "TIMEOUT", "SENSOR_FAULT"])
+});
+var collectionRoute = new Hono3();
+collectionRoute.use("*", createRateLimiter("collection_api"));
+function errorJson2(c, status, code, message) {
+  const body = {
+    error: {
+      code,
+      message,
+      requestId: c.get("requestId") ?? crypto.randomUUID(),
+      timestamp: (/* @__PURE__ */ new Date()).toISOString()
+    }
+  };
+  return c.json(body, status);
+}
+__name(errorJson2, "errorJson");
+async function verifyOperatorKey(c) {
+  const configured = c.env.INTERNAL_PROCESSOR_SECRET;
+  const presented = c.req.header("x-internal-adapter-key");
+  if (!configured || !presented) return false;
+  const expected = await sha256HexText(configured);
+  const actual = await sha256HexText(presented);
+  return timingSafeEqualHex(expected, actual);
+}
+__name(verifyOperatorKey, "verifyOperatorKey");
+async function verifyOrderCredential(c, m6Repo, order2) {
+  const bearerToken = extractBearerToken(c.req.header("authorization"));
+  const cookieToken = bearerToken ? null : extractCookieValue(c.req.header("cookie"), ORDER_ACCESS_COOKIE_NAME);
+  const token = bearerToken ?? cookieToken;
+  const viaCookie = !bearerToken && Boolean(cookieToken);
+  if (!token) {
+    return errorJson2(c, 401, "UNAUTHORIZED", "Order access credential is required.");
+  }
+  const method = c.req.method.toUpperCase();
+  if (viaCookie && method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+    if (!isAllowedOrigin(c.req.header("origin"), c.env.CORS_ALLOWED_ORIGINS)) {
+      return errorJson2(
+        c,
+        403,
+        "CSRF_REJECTED",
+        "Cross-origin or missing Origin header rejected for cookie-authenticated request."
+      );
+    }
+  }
+  const stored = await m6Repo.getStudentOrderToken(order2.id);
+  if (!stored) {
+    return errorJson2(c, 403, "FORBIDDEN", "No valid access token exists for this order.");
+  }
+  const presentedHash = await sha256HexText(token);
+  if (!timingSafeEqualHex(presentedHash, stored.token_hash)) {
+    return errorJson2(c, 403, "FORBIDDEN", "Invalid order access token.");
+  }
+  if (stored.shop_id !== order2.shop_id) {
+    return errorJson2(c, 403, "SHOP_MISMATCH", "Order token does not match order shop.");
+  }
+  if (stored.revoked_at !== null) {
+    return errorJson2(c, 403, "TOKEN_REVOKED", "Order access token has been revoked.");
+  }
+  if (Date.parse(stored.expires_at) <= Date.now()) {
+    return errorJson2(c, 410, "TOKEN_EXPIRED", "Order access token has expired.");
+  }
+  return null;
+}
+__name(verifyOrderCredential, "verifyOrderCredential");
+function serializeCollection(row, comp) {
+  return {
+    collectionSessionId: row.id,
+    orderId: row.order_id,
+    shopId: row.shop_id,
+    printJobId: row.print_job_id,
+    compartmentId: row.compartment_id,
+    compartmentLabel: comp?.display_label ?? row.compartment_id,
+    lockerBankId: comp?.locker_bank_id ?? "locker_bank_demo_01",
+    compartmentStatus: comp?.status ?? null,
+    doorState: comp?.door_state ?? null,
+    completionMode: row.completion_mode,
+    status: row.status,
+    tokenConsumedAt: row.token_consumed_at,
+    unlockedAt: row.unlocked_at,
+    doorOpenedAt: row.door_opened_at,
+    doorClosedAt: row.door_closed_at,
+    collectedAt: row.collected_at,
+    revokedAt: row.revoked_at,
+    expiresAt: row.expires_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    simulationNotice: "Simulated locker collection only \u2014 no physical lock or pages involved."
+  };
+}
+__name(serializeCollection, "serializeCollection");
+collectionRoute.post("/orders/:id/collection", async (c) => {
+  if (!c.env.DB) return errorJson2(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 unavailable.");
+  const m3Repo = new M3Repository(c.env.DB);
+  const m4Repo = new M4Repository(c.env.DB);
+  const m6Repo = new M6Repository(c.env.DB);
+  const colRepo = new CollectionRepository(c.env.DB);
+  const order2 = await m3Repo.getOrderById(c.req.param("id"));
+  if (!order2) return errorJson2(c, 404, "ORDER_NOT_FOUND", "Order not found.");
+  const authErr = await verifyOrderCredential(c, m6Repo, order2);
+  if (authErr) return authErr;
+  const existing = await colRepo.getByOrderId(order2.id);
+  if (existing) {
+    const comp = await colRepo.getCompartment(existing.compartment_id);
+    return c.json({
+      collection: serializeCollection(existing, comp),
+      idempotentReplay: true,
+      requestId: c.get("requestId")
+    });
+  }
+  if (order2.status !== "PAID") {
+    return errorJson2(
+      c,
+      409,
+      "ORDER_NOT_PAID",
+      `Only PAID orders can enter collection (current status: ${order2.status}).`
+    );
+  }
+  const printJob = await m4Repo.getJobByOrderId(order2.id);
+  if (!printJob) {
+    return errorJson2(c, 409, "PRINT_JOB_MISSING", "No print job exists for this order.");
+  }
+  if (printJob.status !== "COMPLETED") {
+    return errorJson2(
+      c,
+      409,
+      "PRINT_NOT_COMPLETED",
+      `Order cannot enter collection while print job is '${printJob.status}'.`
+    );
+  }
+  if (!printJob.spooler_job_id || !printJob.spooler_job_id.startsWith("sim_")) {
+    return errorJson2(
+      c,
+      422,
+      "UNSUPPORTED_COMPLETION_MODE",
+      "M7.2 collection simulation requires explicit SIMULATED print completion."
+    );
+  }
+  const now = /* @__PURE__ */ new Date();
+  const nowIso = now.toISOString();
+  const compartment = await colRepo.allocateCompartmentAtomic(order2.shop_id, order2.id, nowIso);
+  if (!compartment) {
+    return errorJson2(
+      c,
+      409,
+      "NO_COMPARTMENT_AVAILABLE",
+      "No available locker compartments for this shop. Please try again shortly."
+    );
+  }
+  const rawToken = generateCollectionToken();
+  const tokenHash = await sha256HexText(rawToken);
+  const expiresAt = new Date(now.getTime() + DEFAULT_COLLECTION_TTL_SECONDS * 1e3).toISOString();
+  const session = await colRepo.createCollectionSession({
+    id: generateId("col"),
+    orderId: order2.id,
+    shopId: order2.shop_id,
+    printJobId: printJob.id,
+    compartmentId: compartment.id,
+    tokenHash,
+    expiresAt,
+    nowIso
+  });
+  await colRepo.appendEvent({
+    compartmentId: compartment.id,
+    shopId: order2.shop_id,
+    orderId: order2.id,
+    collectionSessionId: session.id,
+    eventType: "RESERVED",
+    actorType: "SYSTEM",
+    metadata: { completionMode: "SIMULATED" },
+    nowIso
+  });
+  return c.json(
+    {
+      collection: serializeCollection(session, compartment),
+      // Returned ONCE; NEVER stored in plaintext, logs, or re-disclosed on GET/replay.
+      collectionToken: rawToken,
+      qrPayload: rawToken,
+      idempotentReplay: false,
+      requestId: c.get("requestId")
+    },
+    201
+  );
+});
+collectionRoute.get("/orders/:id/collection", async (c) => {
+  if (!c.env.DB) return errorJson2(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 unavailable.");
+  const m3Repo = new M3Repository(c.env.DB);
+  const m6Repo = new M6Repository(c.env.DB);
+  const colRepo = new CollectionRepository(c.env.DB);
+  const order2 = await m3Repo.getOrderById(c.req.param("id"));
+  if (!order2) return errorJson2(c, 404, "ORDER_NOT_FOUND", "Order not found.");
+  const authErr = await verifyOrderCredential(c, m6Repo, order2);
+  if (authErr) return authErr;
+  const session = await colRepo.getByOrderId(order2.id);
+  if (!session) {
+    return errorJson2(c, 404, "COLLECTION_NOT_FOUND", "No collection session exists for this order.");
+  }
+  const comp = await colRepo.getCompartment(session.compartment_id);
+  return c.json({
+    collection: serializeCollection(session, comp),
+    requestId: c.get("requestId")
+  });
+});
+collectionRoute.post("/orders/:id/collection/confirm", async (c) => {
+  if (!c.env.DB) return errorJson2(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 unavailable.");
+  const m3Repo = new M3Repository(c.env.DB);
+  const m6Repo = new M6Repository(c.env.DB);
+  const colRepo = new CollectionRepository(c.env.DB);
+  const order2 = await m3Repo.getOrderById(c.req.param("id"));
+  if (!order2) return errorJson2(c, 404, "ORDER_NOT_FOUND", "Order not found.");
+  const authErr = await verifyOrderCredential(c, m6Repo, order2);
+  if (authErr) return authErr;
+  const result = await colRepo.confirmCollection(order2.id, (/* @__PURE__ */ new Date()).toISOString());
+  if (!result) {
+    return errorJson2(
+      c,
+      409,
+      "COLLECTION_NOT_UNLOCKED",
+      "Collection can only be confirmed after the locker has been unlocked."
+    );
+  }
+  const comp = await colRepo.getCompartment(result.session.compartment_id);
+  return c.json({
+    collection: serializeCollection(result.session, comp),
+    alreadyCollected: result.alreadyCollected,
+    requestId: c.get("requestId")
+  });
+});
+collectionRoute.post("/orders/:id/collection/revoke", async (c) => {
+  if (!c.env.DB) return errorJson2(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 unavailable.");
+  const m3Repo = new M3Repository(c.env.DB);
+  const m6Repo = new M6Repository(c.env.DB);
+  const colRepo = new CollectionRepository(c.env.DB);
+  const order2 = await m3Repo.getOrderById(c.req.param("id"));
+  if (!order2) return errorJson2(c, 404, "ORDER_NOT_FOUND", "Order not found.");
+  const authErr = await verifyOrderCredential(c, m6Repo, order2);
+  if (authErr) return authErr;
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const revoked = await colRepo.revokeToken(order2.id, nowIso);
+  if (!revoked) {
+    return errorJson2(c, 409, "TOKEN_NOT_REVOCABLE", "No active unconsumed collection token found.");
+  }
+  const sess = await colRepo.getByOrderId(order2.id);
+  if (sess) {
+    await colRepo.appendEvent({
+      compartmentId: sess.compartment_id,
+      shopId: sess.shop_id,
+      orderId: sess.order_id,
+      collectionSessionId: sess.id,
+      eventType: "TOKEN_REVOKED",
+      actorType: "STUDENT",
+      nowIso
+    });
+  }
+  return c.json({ revoked: true, orderId: order2.id, requestId: c.get("requestId") });
+});
+collectionRoute.post("/orders/:id/collection/reissue", async (c) => {
+  if (!c.env.DB) return errorJson2(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 unavailable.");
+  const m3Repo = new M3Repository(c.env.DB);
+  const m6Repo = new M6Repository(c.env.DB);
+  const colRepo = new CollectionRepository(c.env.DB);
+  const order2 = await m3Repo.getOrderById(c.req.param("id"));
+  if (!order2) return errorJson2(c, 404, "ORDER_NOT_FOUND", "Order not found.");
+  const authErr = await verifyOrderCredential(c, m6Repo, order2);
+  if (authErr) return authErr;
+  if (order2.status !== "PAID") {
+    return errorJson2(c, 409, "ORDER_NOT_PAID", "Order is no longer eligible for collection.");
+  }
+  const existing = await colRepo.getByOrderId(order2.id);
+  if (!existing) {
+    return errorJson2(c, 404, "COLLECTION_NOT_FOUND", "No collection session exists for this order.");
+  }
+  if (existing.status !== "READY" || existing.token_consumed_at !== null || existing.revoked_at !== null) {
+    return errorJson2(
+      c,
+      409,
+      "REISSUE_NOT_ALLOWED",
+      `Cannot reissue token in state '${existing.status}'. Operator reconciliation required.`
+    );
+  }
+  const comp = await colRepo.getCompartment(existing.compartment_id);
+  if (!comp || comp.status === "FAULT" || comp.status === "OUT_OF_SERVICE") {
+    return errorJson2(
+      c,
+      409,
+      "COMPARTMENT_UNAVAILABLE",
+      "Assigned compartment is faulted or out of service; operator reconciliation required."
+    );
+  }
+  const now = /* @__PURE__ */ new Date();
+  const nowIso = now.toISOString();
+  const newRawToken = generateCollectionToken();
+  const newTokenHash = await sha256HexText(newRawToken);
+  const newExpiresAt = new Date(now.getTime() + DEFAULT_COLLECTION_TTL_SECONDS * 1e3).toISOString();
+  const updated = await colRepo.reissueTokenAtomic({
+    orderId: order2.id,
+    shopId: order2.shop_id,
+    newTokenHash,
+    newExpiresAt,
+    nowIso
+  });
+  if (!updated) {
+    return errorJson2(
+      c,
+      409,
+      "REISSUE_CONFLICT",
+      "Concurrent reissuance or state change occurred. Please refresh and try again."
+    );
+  }
+  await colRepo.appendEvent({
+    compartmentId: updated.compartment_id,
+    shopId: updated.shop_id,
+    orderId: updated.order_id,
+    collectionSessionId: updated.id,
+    eventType: "TOKEN_REISSUED",
+    actorType: "STUDENT",
+    metadata: { completionMode: "SIMULATED" },
+    nowIso
+  });
+  return c.json({
+    collection: serializeCollection(updated, comp),
+    collectionToken: newRawToken,
+    qrPayload: newRawToken,
+    reissued: true,
+    requestId: c.get("requestId")
+  });
+});
+collectionRoute.post("/collection/unlock", async (c) => {
+  if (!c.env.DB) return errorJson2(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 unavailable.");
+  let rawBody;
+  try {
+    rawBody = await c.req.json();
+  } catch {
+    return errorJson2(c, 400, "INVALID_JSON", "Request body must be valid JSON.");
+  }
+  const parsed = unlockSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return errorJson2(c, 400, "VALIDATION_ERROR", "Valid shopId and collectionToken are required.");
+  }
+  const baseRepo = new PrintFlowRepository(c.env.DB);
+  const colRepo = new CollectionRepository(c.env.DB);
+  const shop = await baseRepo.findActiveShop(parsed.data.shopId);
+  if (!shop) {
+    return errorJson2(c, 404, "SHOP_NOT_FOUND", "Active shop not found.");
+  }
+  const tokenHash = await sha256HexText(parsed.data.collectionToken);
+  const session = await colRepo.getByTokenHash(tokenHash);
+  if (!session || !timingSafeEqualHex(tokenHash, session.token_hash)) {
+    return errorJson2(c, 403, "INVALID_TOKEN", "Invalid collection token.");
+  }
+  if (session.shop_id !== shop.id) {
+    return errorJson2(c, 403, "SHOP_MISMATCH", "Collection token does not belong to this shop.");
+  }
+  if (parsed.data.compartmentId && parsed.data.compartmentId !== session.compartment_id) {
+    return errorJson2(
+      c,
+      403,
+      "COMPARTMENT_MISMATCH",
+      "Collection token is not bound to the requested compartment."
+    );
+  }
+  if (session.revoked_at !== null || session.status === "REVOKED") {
+    return errorJson2(c, 403, "TOKEN_REVOKED", "Collection token has been revoked.");
+  }
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  if (Date.parse(session.expires_at) <= Date.parse(nowIso)) {
+    return errorJson2(c, 410, "TOKEN_EXPIRED", "Collection token has expired.");
+  }
+  if (session.token_consumed_at !== null || session.status !== "READY") {
+    return errorJson2(c, 409, "TOKEN_ALREADY_USED", "Collection token has already been used.");
+  }
+  const unlocked = await colRepo.consumeTokenAndUnlockAtomic(
+    session.id,
+    session.compartment_id,
+    nowIso
+  );
+  if (!unlocked) {
+    await colRepo.appendEvent({
+      compartmentId: session.compartment_id,
+      shopId: session.shop_id,
+      orderId: session.order_id,
+      collectionSessionId: session.id,
+      eventType: "UNLOCK_FAILED",
+      actorType: "SIMULATOR",
+      nowIso
+    });
+    return errorJson2(
+      c,
+      409,
+      "UNLOCK_UNCERTAIN_OR_CONFLICT",
+      "Unlock could not be completed atomically. Do not retry automatically; operator check required."
+    );
+  }
+  const cmdRepo = new LockerCommandRepository(c.env.DB);
+  const comp = await colRepo.getCompartment(session.compartment_id);
+  const command = await cmdRepo.enqueueCommand({
+    id: generateId("lcmd"),
+    shopId: session.shop_id,
+    lockerBankId: comp?.locker_bank_id ?? "locker_bank_demo_01",
+    compartmentId: session.compartment_id,
+    orderId: session.order_id,
+    collectionSessionId: session.id,
+    commandType: "UNLOCK",
+    idempotencyKey: `unlock:${session.id}`,
+    expiresAt: new Date(Date.now() + 5 * 60 * 1e3).toISOString(),
+    nowIso
+  });
+  await colRepo.appendEvent({
+    compartmentId: session.compartment_id,
+    shopId: session.shop_id,
+    orderId: session.order_id,
+    collectionSessionId: session.id,
+    eventType: "UNLOCK_ISSUED",
+    actorType: "SIMULATOR",
+    metadata: { completionMode: "SIMULATED", commandId: command.id },
+    nowIso
+  });
+  const updated = await colRepo.getByOrderId(session.order_id);
+  return c.json({
+    unlocked: true,
+    compartmentId: session.compartment_id,
+    commandId: command.id,
+    collection: updated ? serializeCollection(updated, comp) : null,
+    simulationNotice: "Simulated unlock only \u2014 no physical lock was energized.",
+    requestId: c.get("requestId")
+  });
+});
+collectionRoute.post("/collection/door-event", async (c) => {
+  if (!c.env.DB) return errorJson2(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 unavailable.");
+  if (!await verifyOperatorKey(c)) {
+    return errorJson2(c, 401, "UNAUTHORIZED", "Valid X-Internal-Adapter-Key required.");
+  }
+  let rawBody;
+  try {
+    rawBody = await c.req.json();
+  } catch {
+    return errorJson2(c, 400, "INVALID_JSON", "Request body must be valid JSON.");
+  }
+  const parsed = doorEventSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return errorJson2(c, 400, "VALIDATION_ERROR", "Valid compartmentId and eventType required.");
+  }
+  const colRepo = new CollectionRepository(c.env.DB);
+  const updated = await colRepo.recordDoorEvent({
+    compartmentId: parsed.data.compartmentId,
+    eventType: parsed.data.eventType,
+    nowIso: (/* @__PURE__ */ new Date()).toISOString(),
+    actorType: "SIMULATOR"
+  });
+  if (!updated) return errorJson2(c, 404, "COMPARTMENT_NOT_FOUND", "Compartment not found.");
+  return c.json({ compartment: updated, requestId: c.get("requestId") });
+});
+collectionRoute.get("/admin/lockers", async (c) => {
+  if (!c.env.DB) return errorJson2(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 unavailable.");
+  if (!await verifyOperatorKey(c)) {
+    return errorJson2(c, 401, "UNAUTHORIZED", "Valid X-Internal-Adapter-Key required.");
+  }
+  const colRepo = new CollectionRepository(c.env.DB);
+  const compartments = await colRepo.listCompartments();
+  return c.json({ compartments, requestId: c.get("requestId") });
+});
+collectionRoute.get("/admin/lockers/events", async (c) => {
+  if (!c.env.DB) return errorJson2(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 unavailable.");
+  if (!await verifyOperatorKey(c)) {
+    return errorJson2(c, 401, "UNAUTHORIZED", "Valid X-Internal-Adapter-Key required.");
+  }
+  const colRepo = new CollectionRepository(c.env.DB);
+  const events = await colRepo.listEvents(100, c.req.query("compartmentId"));
+  return c.json({ events, requestId: c.get("requestId") });
+});
+collectionRoute.post("/admin/lockers/:compartmentId/fault", async (c) => {
+  if (!c.env.DB) return errorJson2(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 unavailable.");
+  if (!await verifyOperatorKey(c)) {
+    return errorJson2(c, 401, "UNAUTHORIZED", "Valid X-Internal-Adapter-Key required.");
+  }
+  const colRepo = new CollectionRepository(c.env.DB);
+  const updated = await colRepo.setCompartmentFault(
+    c.req.param("compartmentId"),
+    true,
+    (/* @__PURE__ */ new Date()).toISOString()
+  );
+  if (!updated) return errorJson2(c, 404, "COMPARTMENT_NOT_FOUND", "Compartment not found.");
+  return c.json({ compartment: updated, requestId: c.get("requestId") });
+});
+collectionRoute.post("/admin/lockers/:compartmentId/clear-fault", async (c) => {
+  if (!c.env.DB) return errorJson2(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 unavailable.");
+  if (!await verifyOperatorKey(c)) {
+    return errorJson2(c, 401, "UNAUTHORIZED", "Valid X-Internal-Adapter-Key required.");
+  }
+  const colRepo = new CollectionRepository(c.env.DB);
+  const updated = await colRepo.setCompartmentFault(
+    c.req.param("compartmentId"),
+    false,
+    (/* @__PURE__ */ new Date()).toISOString()
+  );
+  if (!updated) return errorJson2(c, 404, "COMPARTMENT_NOT_FOUND", "Compartment not found.");
+  return c.json({ compartment: updated, requestId: c.get("requestId") });
+});
+collectionRoute.post("/admin/lockers/:compartmentId/open", async (c) => {
+  if (!c.env.DB) return errorJson2(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 unavailable.");
+  if (!await verifyOperatorKey(c)) {
+    return errorJson2(c, 401, "UNAUTHORIZED", "Valid X-Internal-Adapter-Key required.");
+  }
+  const colRepo = new CollectionRepository(c.env.DB);
+  const compId = c.req.param("compartmentId");
+  const comp = await colRepo.getCompartment(compId);
+  if (!comp) return errorJson2(c, 404, "COMPARTMENT_NOT_FOUND", "Compartment not found.");
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  await colRepo.appendEvent({
+    compartmentId: compId,
+    shopId: comp.shop_id,
+    orderId: comp.assigned_order_id,
+    eventType: "ADMIN_OPEN",
+    actorType: "OPERATOR",
+    metadata: { manualOperatorOverride: true, simulatedOnly: true },
+    nowIso
+  });
+  return c.json({
+    opened: true,
+    compartmentId: compId,
+    simulatedOnly: true,
+    note: "Manual operator override logged; student collection token was NOT consumed or forged.",
+    requestId: c.get("requestId")
+  });
+});
 
 // src/routes/health.ts
 var healthRoute = new Hono3();
@@ -25191,58 +26346,6 @@ function calculatePrintPrice(rule, input2) {
 }
 __name(calculatePrintPrice, "calculatePrintPrice");
 
-// src/security/orderCookie.ts
-var ORDER_ACCESS_COOKIE_NAME = "pf_order_access";
-var DEFAULT_ALLOWED_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"];
-function buildOrderCookiePath(orderId) {
-  return `/api/v1/orders/${encodeURIComponent(orderId)}`;
-}
-__name(buildOrderCookiePath, "buildOrderCookiePath");
-function shouldUseSecureCookie(environment, requestUrl) {
-  const env = environment?.trim().toLowerCase();
-  if (env === "production" || env === "staging") return true;
-  return Boolean(requestUrl && requestUrl.startsWith("https://"));
-}
-__name(shouldUseSecureCookie, "shouldUseSecureCookie");
-function buildSetOrderAccessCookieHeader(orderId, rawToken, maxAgeSeconds, secure) {
-  const path = buildOrderCookiePath(orderId);
-  const maxAge = Math.max(0, Math.floor(maxAgeSeconds));
-  const secureFlag = secure ? "; Secure" : "";
-  return `${ORDER_ACCESS_COOKIE_NAME}=${rawToken}; Path=${path}; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secureFlag}`;
-}
-__name(buildSetOrderAccessCookieHeader, "buildSetOrderAccessCookieHeader");
-function buildClearOrderAccessCookieHeader(orderId, secure) {
-  const path = buildOrderCookiePath(orderId);
-  const secureFlag = secure ? "; Secure" : "";
-  return `${ORDER_ACCESS_COOKIE_NAME}=; Path=${path}; HttpOnly; SameSite=Lax; Max-Age=0${secureFlag}`;
-}
-__name(buildClearOrderAccessCookieHeader, "buildClearOrderAccessCookieHeader");
-function extractCookieValue(cookieHeader, name) {
-  if (!cookieHeader) return null;
-  for (const part of cookieHeader.split(";")) {
-    const eqIndex = part.indexOf("=");
-    if (eqIndex === -1) continue;
-    const cookieName = part.slice(0, eqIndex).trim();
-    if (cookieName !== name) continue;
-    const cookieValue = part.slice(eqIndex + 1).trim();
-    return cookieValue || null;
-  }
-  return null;
-}
-__name(extractCookieValue, "extractCookieValue");
-function parseAllowedOrigins(rawAllowedOrigins) {
-  if (!rawAllowedOrigins) return DEFAULT_ALLOWED_ORIGINS;
-  const parsed = rawAllowedOrigins.split(",").map((origin) => origin.trim()).filter(Boolean);
-  return parsed.length > 0 ? parsed : DEFAULT_ALLOWED_ORIGINS;
-}
-__name(parseAllowedOrigins, "parseAllowedOrigins");
-function isAllowedOrigin(origin, rawAllowedOrigins) {
-  const normalized = origin?.trim();
-  if (!normalized) return false;
-  return parseAllowedOrigins(rawAllowedOrigins).includes(normalized);
-}
-__name(isAllowedOrigin, "isAllowedOrigin");
-
 // src/routes/m3.ts
 var DEFAULT_QUOTE_TTL_SECONDS = 600;
 var DEFAULT_ORDER_TOKEN_TTL_HOURS = 48;
@@ -25250,15 +26353,15 @@ var mockProvider = new MockPaymentProvider();
 async function verifyDocumentUploadToken(c, baseRepo, uploadSessionId) {
   const token = extractBearerToken(c.req.header("authorization"));
   if (!token) {
-    return errorJson2(c, 401, "UNAUTHORIZED", "Bearer upload-session token is required.");
+    return errorJson3(c, 401, "UNAUTHORIZED", "Bearer upload-session token is required.");
   }
   const session = await baseRepo.getUploadSession(uploadSessionId);
   if (!session) {
-    return errorJson2(c, 403, "FORBIDDEN", "Invalid upload-session authorization.");
+    return errorJson3(c, 403, "FORBIDDEN", "Invalid upload-session authorization.");
   }
   const tokenHash = await sha256HexText(token);
   if (!timingSafeEqualHex(tokenHash, session.token_hash)) {
-    return errorJson2(c, 403, "FORBIDDEN", "Invalid upload-session token.");
+    return errorJson3(c, 403, "FORBIDDEN", "Invalid upload-session token.");
   }
   return null;
 }
@@ -25269,13 +26372,13 @@ async function verifyOrderAccessToken(c, m6Repo, order2) {
   const token = bearerToken ?? cookieToken;
   const viaCookie = !bearerToken && Boolean(cookieToken);
   if (!token) {
-    return errorJson2(c, 401, "UNAUTHORIZED", "Order access credential is required.");
+    return errorJson3(c, 401, "UNAUTHORIZED", "Order access credential is required.");
   }
   const method = c.req.method.toUpperCase();
   if (viaCookie && method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
     const origin = c.req.header("origin");
     if (!isAllowedOrigin(origin, c.env.CORS_ALLOWED_ORIGINS)) {
-      return errorJson2(
+      return errorJson3(
         c,
         403,
         "CSRF_REJECTED",
@@ -25285,20 +26388,20 @@ async function verifyOrderAccessToken(c, m6Repo, order2) {
   }
   const stored = await m6Repo.getStudentOrderToken(order2.id);
   if (!stored) {
-    return errorJson2(c, 403, "FORBIDDEN", "No valid access token exists for this order.");
+    return errorJson3(c, 403, "FORBIDDEN", "No valid access token exists for this order.");
   }
   const presentedHash = await sha256HexText(token);
   if (!timingSafeEqualHex(presentedHash, stored.token_hash)) {
-    return errorJson2(c, 403, "FORBIDDEN", "Invalid order access token.");
+    return errorJson3(c, 403, "FORBIDDEN", "Invalid order access token.");
   }
   if (stored.shop_id !== order2.shop_id) {
-    return errorJson2(c, 403, "SHOP_MISMATCH", "Order token does not match order shop.");
+    return errorJson3(c, 403, "SHOP_MISMATCH", "Order token does not match order shop.");
   }
   if (stored.revoked_at !== null) {
-    return errorJson2(c, 403, "TOKEN_REVOKED", "Order access token has been revoked.");
+    return errorJson3(c, 403, "TOKEN_REVOKED", "Order access token has been revoked.");
   }
   if (Date.parse(stored.expires_at) <= Date.now()) {
-    return errorJson2(c, 410, "TOKEN_EXPIRED", "Order access token has expired.");
+    return errorJson3(c, 410, "TOKEN_EXPIRED", "Order access token has expired.");
   }
   return null;
 }
@@ -25365,7 +26468,7 @@ var mockWebhookPayloadSchema = external_exports.object({
   currency: external_exports.string().trim().min(3).max(8),
   occurredAt: external_exports.string().trim().min(1)
 });
-function errorJson2(c, status, code, message) {
+function errorJson3(c, status, code, message) {
   const body = {
     error: {
       code,
@@ -25376,7 +26479,7 @@ function errorJson2(c, status, code, message) {
   };
   return c.json(body, status);
 }
-__name(errorJson2, "errorJson");
+__name(errorJson3, "errorJson");
 async function verifyInternalAdapterKey(c) {
   const configured = c.env.INTERNAL_PROCESSOR_SECRET;
   const presented = c.req.header("x-internal-adapter-key");
@@ -25459,10 +26562,10 @@ var m3Route = new Hono3();
 m3Route.use("*", createRateLimiter("m3_api"));
 m3Route.post("/documents/:id/process", async (c) => {
   if (!c.env.DB) {
-    return errorJson2(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 binding is not configured.");
+    return errorJson3(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 binding is not configured.");
   }
   if (!await verifyInternalAdapterKey(c)) {
-    return errorJson2(
+    return errorJson3(
       c,
       401,
       "UNAUTHORIZED_PROCESSOR",
@@ -25473,11 +26576,11 @@ m3Route.post("/documents/:id/process", async (c) => {
   try {
     rawBody = await c.req.json();
   } catch {
-    return errorJson2(c, 400, "INVALID_JSON", "Request body must be valid JSON.");
+    return errorJson3(c, 400, "INVALID_JSON", "Request body must be valid JSON.");
   }
   const parsed = processDocumentSchema.safeParse(rawBody);
   if (!parsed.success) {
-    return errorJson2(
+    return errorJson3(
       c,
       400,
       "VALIDATION_ERROR",
@@ -25489,13 +26592,13 @@ m3Route.post("/documents/:id/process", async (c) => {
   const baseRepo = new PrintFlowRepository(c.env.DB);
   const doc = await m3Repo.getDocumentById(docId);
   if (!doc) {
-    return errorJson2(c, 404, "DOCUMENT_NOT_FOUND", "Document not found.");
+    return errorJson3(c, 404, "DOCUMENT_NOT_FOUND", "Document not found.");
   }
   if (doc.status === "DELETED") {
-    return errorJson2(c, 410, "DOCUMENT_DELETED", "Document has been deleted.");
+    return errorJson3(c, 410, "DOCUMENT_DELETED", "Document has been deleted.");
   }
   if (doc.sha256_hex && doc.sha256_hex.toLowerCase() !== parsed.data.documentSha256.toLowerCase()) {
-    return errorJson2(
+    return errorJson3(
       c,
       409,
       "SHA256_MISMATCH",
@@ -25503,7 +26606,7 @@ m3Route.post("/documents/:id/process", async (c) => {
     );
   }
   if (parsed.data.status === "VALIDATED" && (!parsed.data.pageCount || parsed.data.pageCount < 1)) {
-    return errorJson2(
+    return errorJson3(
       c,
       400,
       "MISSING_PAGE_COUNT",
@@ -25558,33 +26661,33 @@ m3Route.post("/documents/:id/process", async (c) => {
 });
 m3Route.get("/documents/:id/processing", async (c) => {
   if (!c.env.DB) {
-    return errorJson2(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 binding is not configured.");
+    return errorJson3(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 binding is not configured.");
   }
   const docId = c.req.param("id");
   const m3Repo = new M3Repository(c.env.DB);
   const baseRepo = new PrintFlowRepository(c.env.DB);
   const doc = await m3Repo.getDocumentById(docId);
   if (!doc) {
-    return errorJson2(c, 404, "DOCUMENT_NOT_FOUND", "Document not found.");
+    return errorJson3(c, 404, "DOCUMENT_NOT_FOUND", "Document not found.");
   }
   const isInternal = await verifyInternalAdapterKey(c);
   if (!isInternal) {
     const token = extractBearerToken(c.req.header("authorization"));
     if (!token) {
-      return errorJson2(c, 401, "UNAUTHORIZED", "Authorization required.");
+      return errorJson3(c, 401, "UNAUTHORIZED", "Authorization required.");
     }
     const session = await baseRepo.getUploadSession(doc.upload_session_id);
     if (!session) {
-      return errorJson2(c, 403, "FORBIDDEN", "Invalid authorization.");
+      return errorJson3(c, 403, "FORBIDDEN", "Invalid authorization.");
     }
     const tokenHash = await sha256HexText(token);
     if (!timingSafeEqualHex(tokenHash, session.token_hash)) {
-      return errorJson2(c, 403, "FORBIDDEN", "Invalid authorization token.");
+      return errorJson3(c, 403, "FORBIDDEN", "Invalid authorization token.");
     }
   }
   const proc = await m3Repo.getDocumentProcessing(doc.id);
   if (!proc) {
-    return errorJson2(
+    return errorJson3(
       c,
       404,
       "PROCESSING_NOT_FOUND",
@@ -25611,17 +26714,17 @@ m3Route.get("/documents/:id/processing", async (c) => {
 });
 m3Route.get("/shops/:shopId/pricing", async (c) => {
   if (!c.env.DB) {
-    return errorJson2(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 binding is not configured.");
+    return errorJson3(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 binding is not configured.");
   }
   const baseRepo = new PrintFlowRepository(c.env.DB);
   const m3Repo = new M3Repository(c.env.DB);
   const shop = await baseRepo.findActiveShop(c.req.param("shopId"));
   if (!shop) {
-    return errorJson2(c, 404, "SHOP_NOT_FOUND", "Active shop not found.");
+    return errorJson3(c, 404, "SHOP_NOT_FOUND", "Active shop not found.");
   }
   const pricing = await m3Repo.getActivePricing(shop.id);
   if (!pricing) {
-    return errorJson2(c, 404, "PRICING_NOT_CONFIGURED", "No active pricing found for this shop.");
+    return errorJson3(c, 404, "PRICING_NOT_CONFIGURED", "No active pricing found for this shop.");
   }
   const tiers = await m3Repo.getPricingTiers(pricing.id);
   return c.json({
@@ -25632,10 +26735,10 @@ m3Route.get("/shops/:shopId/pricing", async (c) => {
 });
 m3Route.post("/shops/:shopId/pricing", async (c) => {
   if (!c.env.DB) {
-    return errorJson2(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 binding is not configured.");
+    return errorJson3(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 binding is not configured.");
   }
   if (!await verifyInternalAdapterKey(c)) {
-    return errorJson2(
+    return errorJson3(
       c,
       401,
       "UNAUTHORIZED",
@@ -25646,11 +26749,11 @@ m3Route.post("/shops/:shopId/pricing", async (c) => {
   try {
     rawBody = await c.req.json();
   } catch {
-    return errorJson2(c, 400, "INVALID_JSON", "Request body must be valid JSON.");
+    return errorJson3(c, 400, "INVALID_JSON", "Request body must be valid JSON.");
   }
   const parsed = createPricingSchema.safeParse(rawBody);
   if (!parsed.success) {
-    return errorJson2(
+    return errorJson3(
       c,
       400,
       "VALIDATION_ERROR",
@@ -25661,7 +26764,7 @@ m3Route.post("/shops/:shopId/pricing", async (c) => {
   const m3Repo = new M3Repository(c.env.DB);
   const shop = await baseRepo.findActiveShop(c.req.param("shopId"));
   if (!shop) {
-    return errorJson2(c, 404, "SHOP_NOT_FOUND", "Active shop not found.");
+    return errorJson3(c, 404, "SHOP_NOT_FOUND", "Active shop not found.");
   }
   const created = await m3Repo.createPricingVersion({
     shopId: shop.id,
@@ -25685,17 +26788,17 @@ m3Route.post("/shops/:shopId/pricing", async (c) => {
 });
 m3Route.post("/quotes", async (c) => {
   if (!c.env.DB) {
-    return errorJson2(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 binding is not configured.");
+    return errorJson3(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 binding is not configured.");
   }
   let rawBody;
   try {
     rawBody = await c.req.json();
   } catch {
-    return errorJson2(c, 400, "INVALID_JSON", "Request body must be valid JSON.");
+    return errorJson3(c, 400, "INVALID_JSON", "Request body must be valid JSON.");
   }
   const parsed = createQuoteSchema.safeParse(rawBody);
   if (!parsed.success) {
-    return errorJson2(
+    return errorJson3(
       c,
       400,
       "VALIDATION_ERROR",
@@ -25706,20 +26809,20 @@ m3Route.post("/quotes", async (c) => {
   const m3Repo = new M3Repository(c.env.DB);
   const shop = await baseRepo.findActiveShop(parsed.data.shopId);
   if (!shop) {
-    return errorJson2(c, 404, "SHOP_NOT_FOUND", "Active shop not found.");
+    return errorJson3(c, 404, "SHOP_NOT_FOUND", "Active shop not found.");
   }
   const doc = await m3Repo.getDocumentById(parsed.data.documentId);
   if (!doc || doc.shop_id !== shop.id) {
-    return errorJson2(c, 404, "DOCUMENT_NOT_FOUND", "Document not found for this shop.");
+    return errorJson3(c, 404, "DOCUMENT_NOT_FOUND", "Document not found for this shop.");
   }
   const uploadAuthErr = await verifyDocumentUploadToken(c, baseRepo, doc.upload_session_id);
   if (uploadAuthErr) return uploadAuthErr;
   if (doc.status === "DELETED") {
-    return errorJson2(c, 410, "DOCUMENT_DELETED", "Document has been deleted.");
+    return errorJson3(c, 410, "DOCUMENT_DELETED", "Document has been deleted.");
   }
   const proc = await m3Repo.getDocumentProcessing(doc.id);
   if (!proc || proc.status !== "VALIDATED" || !proc.page_count) {
-    return errorJson2(
+    return errorJson3(
       c,
       409,
       "DOCUMENT_NOT_VALIDATED",
@@ -25727,7 +26830,7 @@ m3Route.post("/quotes", async (c) => {
     );
   }
   if (doc.sha256_hex && proc.document_sha256.toLowerCase() !== doc.sha256_hex.toLowerCase()) {
-    return errorJson2(
+    return errorJson3(
       c,
       409,
       "DOCUMENT_HASH_MISMATCH",
@@ -25736,7 +26839,7 @@ m3Route.post("/quotes", async (c) => {
   }
   const pricing = await m3Repo.getActivePricing(shop.id);
   if (!pricing) {
-    return errorJson2(c, 404, "PRICING_NOT_CONFIGURED", "No active pricing found for this shop.");
+    return errorJson3(c, 404, "PRICING_NOT_CONFIGURED", "No active pricing found for this shop.");
   }
   const tierRows = await m3Repo.getPricingTiers(pricing.id);
   let calc;
@@ -25768,7 +26871,7 @@ m3Route.post("/quotes", async (c) => {
     );
   } catch (err) {
     if (err instanceof UnsupportedPricingError) {
-      return errorJson2(c, 422, err.code, err.message);
+      return errorJson3(c, 422, err.code, err.message);
     }
     throw err;
   }
@@ -25818,17 +26921,17 @@ m3Route.post("/quotes", async (c) => {
 });
 m3Route.get("/quotes/:id", async (c) => {
   if (!c.env.DB) {
-    return errorJson2(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 binding is not configured.");
+    return errorJson3(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 binding is not configured.");
   }
   const m3Repo = new M3Repository(c.env.DB);
   const baseRepo = new PrintFlowRepository(c.env.DB);
   const quote = await m3Repo.getQuoteById(c.req.param("id"));
   if (!quote) {
-    return errorJson2(c, 404, "QUOTE_NOT_FOUND", "Quote not found.");
+    return errorJson3(c, 404, "QUOTE_NOT_FOUND", "Quote not found.");
   }
   const doc = await m3Repo.getDocumentById(quote.document_id);
   if (!doc) {
-    return errorJson2(c, 404, "DOCUMENT_NOT_FOUND", "Quoted document not found.");
+    return errorJson3(c, 404, "DOCUMENT_NOT_FOUND", "Quoted document not found.");
   }
   const uploadAuthErr = await verifyDocumentUploadToken(c, baseRepo, doc.upload_session_id);
   if (uploadAuthErr) return uploadAuthErr;
@@ -25836,24 +26939,24 @@ m3Route.get("/quotes/:id", async (c) => {
   if (shopHeader) {
     const shop = await baseRepo.findActiveShop(shopHeader);
     if (!shop || shop.id !== quote.shop_id) {
-      return errorJson2(c, 403, "SHOP_MISMATCH", "Quote does not belong to the requested shop.");
+      return errorJson3(c, 403, "SHOP_MISMATCH", "Quote does not belong to the requested shop.");
     }
   }
   return c.json({ quote: serializeQuote(quote), requestId: c.get("requestId") });
 });
 m3Route.post("/orders", async (c) => {
   if (!c.env.DB) {
-    return errorJson2(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 binding is not configured.");
+    return errorJson3(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 binding is not configured.");
   }
   let rawBody;
   try {
     rawBody = await c.req.json();
   } catch {
-    return errorJson2(c, 400, "INVALID_JSON", "Request body must be valid JSON.");
+    return errorJson3(c, 400, "INVALID_JSON", "Request body must be valid JSON.");
   }
   const parsed = createOrderSchema.safeParse(rawBody);
   if (!parsed.success) {
-    return errorJson2(
+    return errorJson3(
       c,
       400,
       "VALIDATION_ERROR",
@@ -25864,12 +26967,12 @@ m3Route.post("/orders", async (c) => {
   const m3Repo = new M3Repository(c.env.DB);
   const shop = await baseRepo.findActiveShop(parsed.data.shopId);
   if (!shop) {
-    return errorJson2(c, 404, "SHOP_NOT_FOUND", "Active shop not found.");
+    return errorJson3(c, 404, "SHOP_NOT_FOUND", "Active shop not found.");
   }
   const existingOrder = await m3Repo.getOrderByIdempotencyKey(parsed.data.idempotencyKey);
   if (existingOrder) {
     if (existingOrder.shop_id !== shop.id) {
-      return errorJson2(c, 409, "IDEMPOTENCY_CONFLICT", "Idempotency key belongs to another shop.");
+      return errorJson3(c, 409, "IDEMPOTENCY_CONFLICT", "Idempotency key belongs to another shop.");
     }
     return c.json({
       order: serializeOrder(existingOrder),
@@ -25879,27 +26982,27 @@ m3Route.post("/orders", async (c) => {
   }
   const quote = await m3Repo.getQuoteById(parsed.data.quoteId);
   if (!quote || quote.shop_id !== shop.id) {
-    return errorJson2(c, 404, "QUOTE_NOT_FOUND", "Quote not found for this shop.");
+    return errorJson3(c, 404, "QUOTE_NOT_FOUND", "Quote not found for this shop.");
   }
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   if (quote.status === "CONSUMED") {
-    return errorJson2(c, 409, "QUOTE_ALREADY_CONSUMED", "Quote has already been consumed.");
+    return errorJson3(c, 409, "QUOTE_ALREADY_CONSUMED", "Quote has already been consumed.");
   }
   if (quote.status === "CANCELLED") {
-    return errorJson2(c, 409, "QUOTE_CANCELLED", "Quote has been cancelled.");
+    return errorJson3(c, 409, "QUOTE_CANCELLED", "Quote has been cancelled.");
   }
   if (quote.status === "EXPIRED" || Date.parse(quote.expires_at) <= Date.parse(nowIso)) {
     await m3Repo.markQuoteExpired(quote.id);
-    return errorJson2(c, 410, "QUOTE_EXPIRED", "Quote has expired. Request a new quote.");
+    return errorJson3(c, 410, "QUOTE_EXPIRED", "Quote has expired. Request a new quote.");
   }
   const doc = await m3Repo.getDocumentById(quote.document_id);
   if (!doc || doc.status === "DELETED") {
-    return errorJson2(c, 409, "DOCUMENT_UNAVAILABLE", "Quoted document is no longer available.");
+    return errorJson3(c, 409, "DOCUMENT_UNAVAILABLE", "Quoted document is no longer available.");
   }
   const uploadAuthErr = await verifyDocumentUploadToken(c, baseRepo, doc.upload_session_id);
   if (uploadAuthErr) return uploadAuthErr;
   if (doc.sha256_hex && doc.sha256_hex.toLowerCase() !== quote.document_sha256.toLowerCase()) {
-    return errorJson2(
+    return errorJson3(
       c,
       409,
       "DOCUMENT_HASH_CHANGED",
@@ -25913,7 +27016,7 @@ m3Route.post("/orders", async (c) => {
     nowIso
   });
   if (!created.ok) {
-    return errorJson2(c, 409, "QUOTE_ALREADY_CONSUMED", "Quote has already been consumed.");
+    return errorJson3(c, 409, "QUOTE_ALREADY_CONSUMED", "Quote has already been consumed.");
   }
   const m6Repo = new M6Repository(c.env.DB);
   const rawOrderToken = generateOrderAccessToken();
@@ -25961,14 +27064,14 @@ m3Route.post("/orders", async (c) => {
 });
 m3Route.post("/orders/:id/session/logout", async (c) => {
   if (!c.env.DB) {
-    return errorJson2(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 binding is not configured.");
+    return errorJson3(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 binding is not configured.");
   }
   const m3Repo = new M3Repository(c.env.DB);
   const m6Repo = new M6Repository(c.env.DB);
   const baseRepo = new PrintFlowRepository(c.env.DB);
   const order2 = await m3Repo.getOrderById(c.req.param("id"));
   if (!order2) {
-    return errorJson2(c, 404, "ORDER_NOT_FOUND", "Order not found.");
+    return errorJson3(c, 404, "ORDER_NOT_FOUND", "Order not found.");
   }
   const tokenErr = await verifyOrderAccessToken(c, m6Repo, order2);
   if (tokenErr) return tokenErr;
@@ -25993,7 +27096,7 @@ m3Route.post("/orders/:id/session/logout", async (c) => {
 });
 m3Route.get("/orders/:id", async (c) => {
   if (!c.env.DB) {
-    return errorJson2(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 binding is not configured.");
+    return errorJson3(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 binding is not configured.");
   }
   const m3Repo = new M3Repository(c.env.DB);
   const m4Repo = new M4Repository(c.env.DB);
@@ -26001,7 +27104,7 @@ m3Route.get("/orders/:id", async (c) => {
   const baseRepo = new PrintFlowRepository(c.env.DB);
   const order2 = await m3Repo.getOrderById(c.req.param("id"));
   if (!order2) {
-    return errorJson2(c, 404, "ORDER_NOT_FOUND", "Order not found.");
+    return errorJson3(c, 404, "ORDER_NOT_FOUND", "Order not found.");
   }
   const tokenErr = await verifyOrderAccessToken(c, m6Repo, order2);
   if (tokenErr) return tokenErr;
@@ -26009,7 +27112,7 @@ m3Route.get("/orders/:id", async (c) => {
   if (shopHeader) {
     const shop = await baseRepo.findActiveShop(shopHeader);
     if (!shop || shop.id !== order2.shop_id) {
-      return errorJson2(c, 403, "SHOP_MISMATCH", "Order does not belong to the requested shop.");
+      return errorJson3(c, 403, "SHOP_MISMATCH", "Order does not belong to the requested shop.");
     }
   }
   const printJob = await m4Repo.getJobByOrderId(order2.id);
@@ -26029,11 +27132,11 @@ m3Route.get("/orders/:id", async (c) => {
 });
 m3Route.post("/orders/:id/mock-payment", async (c) => {
   if (!c.env.DB) {
-    return errorJson2(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 binding is not configured.");
+    return errorJson3(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 binding is not configured.");
   }
   const webhookSecret = c.env.MOCK_PAYMENT_WEBHOOK_SECRET;
   if (!webhookSecret) {
-    return errorJson2(
+    return errorJson3(
       c,
       503,
       "MOCK_SECRET_MISSING",
@@ -26048,22 +27151,22 @@ m3Route.post("/orders/:id/mock-payment", async (c) => {
   }
   const parsed = createMockPaymentSchema.safeParse(rawBody);
   if (!parsed.success) {
-    return errorJson2(c, 400, "VALIDATION_ERROR", "Invalid mock payment scenario.");
+    return errorJson3(c, 400, "VALIDATION_ERROR", "Invalid mock payment scenario.");
   }
   const m3Repo = new M3Repository(c.env.DB);
   const m6Repo = new M6Repository(c.env.DB);
   const baseRepo = new PrintFlowRepository(c.env.DB);
   const order2 = await m3Repo.getOrderById(c.req.param("id"));
   if (!order2) {
-    return errorJson2(c, 404, "ORDER_NOT_FOUND", "Order not found.");
+    return errorJson3(c, 404, "ORDER_NOT_FOUND", "Order not found.");
   }
   const tokenErr = await verifyOrderAccessToken(c, m6Repo, order2);
   if (tokenErr) return tokenErr;
   if (order2.status === "PAID") {
-    return errorJson2(c, 409, "ORDER_ALREADY_PAID", "Order is already PAID.");
+    return errorJson3(c, 409, "ORDER_ALREADY_PAID", "Order is already PAID.");
   }
   if (order2.status === "CANCELLED" || order2.status === "REFUNDED") {
-    return errorJson2(
+    return errorJson3(
       c,
       409,
       "ORDER_NOT_PAYABLE",
@@ -26138,11 +27241,11 @@ m3Route.post("/orders/:id/mock-payment", async (c) => {
 });
 m3Route.post("/webhooks/mock-payment", async (c) => {
   if (!c.env.DB) {
-    return errorJson2(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 binding is not configured.");
+    return errorJson3(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 binding is not configured.");
   }
   const secret = c.env.MOCK_PAYMENT_WEBHOOK_SECRET;
   if (!secret) {
-    return errorJson2(
+    return errorJson3(
       c,
       503,
       "MOCK_SECRET_MISSING",
@@ -26165,17 +27268,17 @@ m3Route.post("/webhooks/mock-payment", async (c) => {
       requestId: c.get("requestId"),
       outcome: "DENIED"
     });
-    return errorJson2(c, 401, "INVALID_SIGNATURE", "Webhook HMAC-SHA256 signature verification failed.");
+    return errorJson3(c, 401, "INVALID_SIGNATURE", "Webhook HMAC-SHA256 signature verification failed.");
   }
   let parsedJson;
   try {
     parsedJson = JSON.parse(rawBody);
   } catch {
-    return errorJson2(c, 400, "INVALID_JSON", "Webhook body must be valid JSON.");
+    return errorJson3(c, 400, "INVALID_JSON", "Webhook body must be valid JSON.");
   }
   const parsed = mockWebhookPayloadSchema.safeParse(parsedJson);
   if (!parsed.success) {
-    return errorJson2(
+    return errorJson3(
       c,
       400,
       "VALIDATION_ERROR",
@@ -26207,7 +27310,7 @@ m3Route.post("/webhooks/mock-payment", async (c) => {
       payloadJson: rawBody,
       receivedAt: nowIso
     });
-    return errorJson2(c, 404, "PAYMENT_NOT_FOUND", "Unknown mock payment reference.");
+    return errorJson3(c, 404, "PAYMENT_NOT_FOUND", "Unknown mock payment reference.");
   }
   if (attempt.order_id !== event.orderId) {
     await m3Repo.recordPaymentEvent({
@@ -26222,11 +27325,11 @@ m3Route.post("/webhooks/mock-payment", async (c) => {
       payloadJson: rawBody,
       receivedAt: nowIso
     });
-    return errorJson2(c, 409, "ORDER_MISMATCH", "Payment reference does not belong to this order.");
+    return errorJson3(c, 409, "ORDER_MISMATCH", "Payment reference does not belong to this order.");
   }
   const order2 = await m3Repo.getOrderById(attempt.order_id);
   if (!order2) {
-    return errorJson2(c, 404, "ORDER_NOT_FOUND", "Associated order not found.");
+    return errorJson3(c, 404, "ORDER_NOT_FOUND", "Associated order not found.");
   }
   if (event.amountPaise !== order2.total_amount_paise) {
     await m3Repo.recordPaymentEvent({
@@ -26241,7 +27344,7 @@ m3Route.post("/webhooks/mock-payment", async (c) => {
       payloadJson: rawBody,
       receivedAt: nowIso
     });
-    return errorJson2(c, 422, "AMOUNT_MISMATCH", "Payment amount does not match immutable order total.");
+    return errorJson3(c, 422, "AMOUNT_MISMATCH", "Payment amount does not match immutable order total.");
   }
   if (event.currency.toUpperCase() !== order2.currency.toUpperCase()) {
     await m3Repo.recordPaymentEvent({
@@ -26256,7 +27359,7 @@ m3Route.post("/webhooks/mock-payment", async (c) => {
       payloadJson: rawBody,
       receivedAt: nowIso
     });
-    return errorJson2(c, 422, "CURRENCY_MISMATCH", "Payment currency does not match immutable order currency.");
+    return errorJson3(c, 422, "CURRENCY_MISMATCH", "Payment currency does not match immutable order currency.");
   }
   const applied = await m3Repo.applyVerifiedPaymentEvent({
     orderId: order2.id,
@@ -26483,7 +27586,7 @@ var createSessionSchema = external_exports.object({
   mimeType: external_exports.enum(ALLOWED_UPLOAD_MIME_TYPES),
   expectedSizeBytes: external_exports.number().int().positive()
 });
-function errorJson3(c, status, code, message) {
+function errorJson4(c, status, code, message) {
   const body = {
     error: {
       code,
@@ -26494,7 +27597,7 @@ function errorJson3(c, status, code, message) {
   };
   return c.json(body, status);
 }
-__name(errorJson3, "errorJson");
+__name(errorJson4, "errorJson");
 function getMaxUploadBytes(c) {
   const parsed = Number.parseInt(c.env.MAX_UPLOAD_SIZE_BYTES ?? "", 10);
   if (Number.isFinite(parsed) && parsed > 0) return parsed;
@@ -26519,14 +27622,14 @@ __name(getRetentionHours, "getRetentionHours");
 function requireBindings(c) {
   if (!c.env.DB) {
     return {
-      errorResponse: errorJson3(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 database binding is not configured.")
+      errorResponse: errorJson4(c, 503, "BINDINGS_UNAVAILABLE", "Local D1 database binding is not configured.")
     };
   }
   try {
     const storage = resolveDocumentStorage(c.env);
     if (!storage) {
       return {
-        errorResponse: errorJson3(c, 503, "BINDINGS_UNAVAILABLE", "Document storage binding (KV or R2) is not configured.")
+        errorResponse: errorJson4(c, 503, "BINDINGS_UNAVAILABLE", "Document storage binding (KV or R2) is not configured.")
       };
     }
     return {
@@ -26537,11 +27640,11 @@ function requireBindings(c) {
   } catch (err) {
     if (err instanceof StorageError) {
       return {
-        errorResponse: errorJson3(c, 503, err.code, err.message)
+        errorResponse: errorJson4(c, 503, err.code, err.message)
       };
     }
     return {
-      errorResponse: errorJson3(c, 503, "STORAGE_UNAVAILABLE", "Document storage initialization failed.")
+      errorResponse: errorJson4(c, 503, "STORAGE_UNAVAILABLE", "Document storage initialization failed.")
     };
   }
 }
@@ -26578,7 +27681,7 @@ async function authorizeSession(c, repo, sessionId, action) {
   const token = extractBearerToken(c.req.header("authorization"));
   if (!token) {
     return {
-      response: errorJson3(
+      response: errorJson4(
         c,
         401,
         "UNAUTHORIZED",
@@ -26589,7 +27692,7 @@ async function authorizeSession(c, repo, sessionId, action) {
   const session = await repo.getUploadSession(sessionId);
   if (!session) {
     return {
-      response: errorJson3(c, 404, "SESSION_NOT_FOUND", "Upload session not found.")
+      response: errorJson4(c, 404, "SESSION_NOT_FOUND", "Upload session not found.")
     };
   }
   const presentedHash = await sha256HexText(token);
@@ -26605,7 +27708,7 @@ async function authorizeSession(c, repo, sessionId, action) {
       metadata: { reason: "invalid_token" }
     });
     return {
-      response: errorJson3(c, 403, "FORBIDDEN", "Invalid upload authorization token.")
+      response: errorJson4(c, 403, "FORBIDDEN", "Invalid upload authorization token.")
     };
   }
   const claimedShopHeader = c.req.header("x-shop-id")?.trim();
@@ -26623,7 +27726,7 @@ async function authorizeSession(c, repo, sessionId, action) {
         metadata: { reason: "shop_mismatch" }
       });
       return {
-        response: errorJson3(
+        response: errorJson4(
           c,
           403,
           "SHOP_MISMATCH",
@@ -26644,11 +27747,11 @@ uploadSessionsRoute.post("/", async (c) => {
   try {
     rawBody = await c.req.json();
   } catch {
-    return errorJson3(c, 400, "INVALID_JSON", "Request body must be valid JSON.");
+    return errorJson4(c, 400, "INVALID_JSON", "Request body must be valid JSON.");
   }
   const parsed = createSessionSchema.safeParse(rawBody);
   if (!parsed.success) {
-    return errorJson3(
+    return errorJson4(
       c,
       400,
       "VALIDATION_ERROR",
@@ -26657,7 +27760,7 @@ uploadSessionsRoute.post("/", async (c) => {
   }
   const maxUploadBytes = getMaxUploadBytes(c);
   if (parsed.data.expectedSizeBytes > maxUploadBytes) {
-    return errorJson3(
+    return errorJson4(
       c,
       413,
       "FILE_TOO_LARGE",
@@ -26666,7 +27769,7 @@ uploadSessionsRoute.post("/", async (c) => {
   }
   const shop = await deps.repo.findActiveShop(parsed.data.shopId);
   if (!shop) {
-    return errorJson3(c, 404, "SHOP_NOT_FOUND", "Active print shop not found.");
+    return errorJson4(c, 404, "SHOP_NOT_FOUND", "Active print shop not found.");
   }
   const sessionId = generateId("upl");
   const documentId = generateId("doc");
@@ -26732,16 +27835,16 @@ uploadSessionsRoute.put("/:id/upload", async (c) => {
   const { session } = auth;
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   if (session.status === "DELETED") {
-    return errorJson3(c, 410, "SESSION_DELETED", "Upload session has been deleted.");
+    return errorJson4(c, 410, "SESSION_DELETED", "Upload session has been deleted.");
   }
   if (session.status === "EXPIRED" || isExpired(session.expires_at, nowIso)) {
     if (session.status !== "EXPIRED") {
       await deps.repo.transitionStatus(session.id, session.status, "EXPIRED", nowIso);
     }
-    return errorJson3(c, 410, "SESSION_EXPIRED", "Upload session has expired.");
+    return errorJson4(c, 410, "SESSION_EXPIRED", "Upload session has expired.");
   }
   if (session.status !== "CREATED") {
-    return errorJson3(
+    return errorJson4(
       c,
       409,
       "INVALID_STATE",
@@ -26753,12 +27856,12 @@ uploadSessionsRoute.put("/:id/upload", async (c) => {
   if (contentLengthHeader) {
     const declaredLength = Number.parseInt(contentLengthHeader, 10);
     if (Number.isFinite(declaredLength) && declaredLength > maxUploadBytes) {
-      return errorJson3(c, 413, "FILE_TOO_LARGE", "Declared payload exceeds upload size limit.");
+      return errorJson4(c, 413, "FILE_TOO_LARGE", "Declared payload exceeds upload size limit.");
     }
   }
   const claimed = await deps.repo.transitionStatus(session.id, "CREATED", "UPLOADING", nowIso);
   if (!claimed) {
-    return errorJson3(c, 409, "UPLOAD_ALREADY_STARTED", "Upload already in progress or completed.");
+    return errorJson4(c, 409, "UPLOAD_ALREADY_STARTED", "Upload already in progress or completed.");
   }
   const buffer = await c.req.arrayBuffer();
   const bytes = new Uint8Array(buffer);
@@ -26770,7 +27873,7 @@ uploadSessionsRoute.put("/:id/upload", async (c) => {
       "Uploaded file is empty.",
       nowIso
     );
-    return errorJson3(c, 400, "EMPTY_FILE", "Uploaded file cannot be empty.");
+    return errorJson4(c, 400, "EMPTY_FILE", "Uploaded file cannot be empty.");
   }
   if (bytes.byteLength > maxUploadBytes) {
     await deps.repo.markSessionRejected(
@@ -26780,7 +27883,7 @@ uploadSessionsRoute.put("/:id/upload", async (c) => {
       `Uploaded file exceeds limit of ${maxUploadBytes} bytes.`,
       nowIso
     );
-    return errorJson3(c, 413, "FILE_TOO_LARGE", "Uploaded file exceeds maximum allowed size.");
+    return errorJson4(c, 413, "FILE_TOO_LARGE", "Uploaded file exceeds maximum allowed size.");
   }
   if (bytes.byteLength !== session.expected_size_bytes) {
     await deps.repo.markSessionRejected(
@@ -26790,7 +27893,7 @@ uploadSessionsRoute.put("/:id/upload", async (c) => {
       `Expected ${session.expected_size_bytes} bytes, received ${bytes.byteLength} bytes.`,
       nowIso
     );
-    return errorJson3(
+    return errorJson4(
       c,
       400,
       "SIZE_MISMATCH",
@@ -26819,7 +27922,7 @@ uploadSessionsRoute.put("/:id/upload", async (c) => {
       outcome: "FAILED",
       metadata: { reason: "UNSUPPORTED_SIGNATURE", detected: sigCheck.detectedMimeType }
     });
-    return errorJson3(
+    return errorJson4(
       c,
       415,
       "UNSUPPORTED_SIGNATURE",
@@ -26831,7 +27934,7 @@ uploadSessionsRoute.put("/:id/upload", async (c) => {
     const quota = await deps.quotaRepo.reserveKvWrite(getDailyKvWriteLimit(c));
     if (!quota.allowed) {
       c.header("Retry-After", "3600");
-      return errorJson3(
+      return errorJson4(
         c,
         429,
         "STORAGE_QUOTA_EXHAUSTED",
@@ -26851,9 +27954,9 @@ uploadSessionsRoute.put("/:id/upload", async (c) => {
   } catch (err) {
     if (err instanceof StorageError) {
       const status = err.code === "QUOTA_EXHAUSTED" ? 429 : err.code === "FILE_TOO_LARGE" ? 413 : err.code === "ENCRYPTION_CONFIG_MISSING" ? 503 : 500;
-      return errorJson3(c, status, err.code, err.message);
+      return errorJson4(c, status, err.code, err.message);
     }
-    return errorJson3(c, 500, "PERSISTENCE_FAILED", "Failed to persist uploaded document.");
+    return errorJson4(c, 500, "PERSISTENCE_FAILED", "Failed to persist uploaded document.");
   }
   await deps.repo.recordUploadedObject(session.id, session.document_id, {
     actualSizeBytes: bytes.byteLength,
@@ -26891,16 +27994,16 @@ uploadSessionsRoute.post("/:id/complete", async (c) => {
   const { session } = auth;
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   if (session.status === "DELETED") {
-    return errorJson3(c, 410, "SESSION_DELETED", "Upload session has been deleted.");
+    return errorJson4(c, 410, "SESSION_DELETED", "Upload session has been deleted.");
   }
   if (session.status === "EXPIRED" || isExpired(session.expires_at, nowIso)) {
     if (session.status !== "EXPIRED") {
       await deps.repo.transitionStatus(session.id, session.status, "EXPIRED", nowIso);
     }
-    return errorJson3(c, 410, "SESSION_EXPIRED", "Upload session has expired.");
+    return errorJson4(c, 410, "SESSION_EXPIRED", "Upload session has expired.");
   }
   if (!["UPLOADED", "VALIDATING", "READY"].includes(session.status)) {
-    return errorJson3(
+    return errorJson4(
       c,
       409,
       "INVALID_STATE",
@@ -26913,10 +28016,10 @@ uploadSessionsRoute.post("/:id/complete", async (c) => {
     if (deps.storage.backend === "kv" && session.sha256_hex && session.actual_size_bytes === session.expected_size_bytes) {
       storageConsistency = "PENDING_PROPAGATION";
     } else {
-      return errorJson3(c, 409, "OBJECT_MISSING", "Uploaded object is missing from private storage.");
+      return errorJson4(c, 409, "OBJECT_MISSING", "Uploaded object is missing from private storage.");
     }
   } else if (head.size !== session.expected_size_bytes) {
-    return errorJson3(
+    return errorJson4(
       c,
       409,
       "SIZE_MISMATCH",
@@ -26964,13 +28067,13 @@ uploadSessionsRoute.post("/:id/preflight", async (c) => {
   const { session } = auth;
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   if (session.status === "DELETED") {
-    return errorJson3(c, 410, "SESSION_DELETED", "Upload session has been deleted.");
+    return errorJson4(c, 410, "SESSION_DELETED", "Upload session has been deleted.");
   }
   if (session.status === "EXPIRED" || isExpired(session.expires_at, nowIso)) {
     if (session.status !== "EXPIRED") {
       await deps.repo.transitionStatus(session.id, session.status, "EXPIRED", nowIso);
     }
-    return errorJson3(c, 410, "SESSION_EXPIRED", "Upload session has expired.");
+    return errorJson4(c, 410, "SESSION_EXPIRED", "Upload session has expired.");
   }
   if (session.status === "READY") {
     return c.json({
@@ -26986,7 +28089,7 @@ uploadSessionsRoute.post("/:id/preflight", async (c) => {
     });
   }
   if (session.status !== "UPLOADED") {
-    return errorJson3(
+    return errorJson4(
       c,
       409,
       "INVALID_STATE",
@@ -26995,7 +28098,7 @@ uploadSessionsRoute.post("/:id/preflight", async (c) => {
   }
   const locked = await deps.repo.transitionStatus(session.id, "UPLOADED", "VALIDATING", nowIso);
   if (!locked) {
-    return errorJson3(c, 409, "INVALID_STATE", "Preflight already in progress.");
+    return errorJson4(c, 409, "INVALID_STATE", "Preflight already in progress.");
   }
   const maxUploadBytes = getMaxUploadBytes(c);
   const head = await deps.storage.headObject(session.object_key);
@@ -27272,6 +28375,9 @@ function createApp() {
       return c.json(body, 503);
     }
     await next();
+    if ((c.env.ENVIRONMENT ?? "").trim().toLowerCase() === "staging") {
+      c.header("X-Robots-Tag", "noindex, nofollow");
+    }
   });
   app2.use(
     "*",
@@ -27307,6 +28413,7 @@ function createApp() {
   app2.route("/api/v1/upload-sessions", uploadSessionsRoute);
   app2.route("/api/v1", m3Route);
   app2.route("/api/v1", agentRoute);
+  app2.route("/api/v1", collectionRoute);
   app2.notFound((c) => {
     const body = {
       error: {

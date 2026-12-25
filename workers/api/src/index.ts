@@ -49,6 +49,9 @@ export function createApp(): Hono<AppEnv> {
       return c.json(body, 503);
     }
     await next();
+    if ((c.env.ENVIRONMENT ?? '').trim().toLowerCase() === 'staging') {
+      c.header('X-Robots-Tag', 'noindex, nofollow');
+    }
   });
 
   // Strict origin-allowlisted CORS (no wildcard origins).

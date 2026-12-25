@@ -67,7 +67,7 @@ class WindowsCredentialSecretStore(SecretStore):
                 "credential_id": creds.credential_id,
                 "secret": creds.secret,
             }
-        ).encode("utf-16le")
+        )
 
         credential = {
             "Type": win32cred.CRED_TYPE_GENERIC,
@@ -100,7 +100,12 @@ class WindowsCredentialSecretStore(SecretStore):
         if not raw_blob:
             return None
         try:
-            decoded = json.loads(bytes(raw_blob).decode("utf-16le"))
+            text_blob = (
+                bytes(raw_blob).decode("utf-16le")
+                if isinstance(raw_blob, (bytes, bytearray, memoryview))
+                else str(raw_blob)
+            )
+            decoded = json.loads(text_blob)
             return StationCredentials(
                 station_id=str(decoded["station_id"]),
                 shop_id=str(decoded["shop_id"]),
